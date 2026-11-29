@@ -1,6 +1,6 @@
 {
   "name": "yanxi",
-  "version": "1.39.0",
+  "version": "1.39.1",
   "private": true,
   "description": "Turn research notes into spaced reviews, and trace evidence back to its sources.",
   "license": "MPL-2.0",

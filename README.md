@@ -6,7 +6,7 @@ Turn research notes into spaced reviews and trace evidence back to its sources. 
 
 ## 安装与开始
 
-社区目录审核通过后，可在 Obsidian 的「设置 → 第三方插件」搜索「研习」并启用。也可以从 [GitHub Releases](https://github.com/twobabycoach/yanxi/releases) 下载 `main.js`、`manifest.json` 和 `styles.css`，放到笔记库的 `.obsidian/plugins/paste-for-research-bridge/`，再启用插件。
+社区目录审核通过后，可在 Obsidian 的「设置 → 第三方插件」搜索「Yanxi」并启用。也可以从 [GitHub Releases](https://github.com/twobabycoach/yanxi/releases) 下载 `main.js`、`manifest.json` 和 `styles.css`，放到笔记库的 `.obsidian/plugins/paste-for-research-bridge/`，再启用插件。
 
 从笔记选中文字，用命令面板制作挖空卡，或留作科研复习。复习时在功能区打开「研习 · 打开复习台」，按当前笔记、来源或自定义范围开始一轮。短问答、挖空和科研判断都按 FSRS-7 排程。分享卡可选竖版或随内容，按需附上出处、页码或引文键，再复制图片或保存 PNG。
 
