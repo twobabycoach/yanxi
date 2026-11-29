@@ -1,0 +1,14 @@
+{
+  "name": "yanxi",
+  "version": "1.39.0",
+  "private": true,
+  "description": "Turn research notes into spaced reviews, and trace evidence back to its sources.",
+  "license": "MPL-2.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node scripts/build.cjs",
+    "test": "npm run build && node --test tests/*_test.cjs && node tests/research_bridge_check.cjs main.js"
+  }
+}

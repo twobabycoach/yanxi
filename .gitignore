@@ -1,0 +1,6 @@
+/main.js
+/dist/
+/.codex-tmp/
+/.obsidian/
+/node_modules/
+.DS_Store

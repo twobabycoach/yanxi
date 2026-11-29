@@ -1,0 +1,10 @@
+{
+  "id": "paste-for-research-bridge",
+  "name": "研习",
+  "version": "1.39.0",
+  "minAppVersion": "1.15.1",
+  "description": "Turn research notes into spaced reviews, and trace evidence back to its sources.",
+  "author": "二宝学长",
+  "isDesktopOnly": true,
+  "authorUrl": "https://github.com/twobabycoach"
+}
