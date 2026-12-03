@@ -60,6 +60,18 @@ async function rejects(work, match, name) { await assert.rejects(work, match, na
   await rejects(() => client.suggestReviewQuestion({}, frame), /直接核对的问题/, 'the question output cannot include an authored answer');
   const judgment = { kind: 'research', question: '结果适用于所有学科。', answer: '样本只包括历史学研究者。',
     materials: ['材料中的观测只来自历史学。', '全文假设了跨学科的相同条件。'], decision: '写得更窄' };
+  const materialQuestion = '只纳入历史学研究者的观测，能把结论推广到哪些学科？';
+  next = { message: { content: JSON.stringify({ question: materialQuestion + '请说明判断依据。' }) }, done_reason: 'stop' };
+  const question = await client.suggestReviewQuestion({}, judgment);
+  const questionRequest = requests.findLast(entry => entry.route === '/api/chat').options.body;
+  const questionPayload = JSON.parse(questionRequest.messages[1].content);
+  check(question.question === materialQuestion && questionPayload.摘录.join() === judgment.materials.join()
+    && !JSON.stringify(questionPayload).includes(judgment.answer) && questionRequest.format.properties.question.maxLength === 120,
+    'a material-based question survives a redundant trailing instruction without sending the authored answer');
+  next = { message: { content: JSON.stringify({ question: materialQuestion + '还有哪些研究可以比较？' }) }, done_reason: 'stop' };
+  await rejects(() => client.suggestReviewQuestion({}, judgment), /直接核对的问题/, 'multiple questions are still rejected');
+  next = { message: { content: JSON.stringify({ question: materialQuestion + '结果只能用于历史学。' }) }, done_reason: 'stop' };
+  await rejects(() => client.suggestReviewQuestion({}, judgment), /直接核对的问题/, 'an appended answer is still rejected');
   next = { message: { content: '{"hint":"先比一比研究对象与原句的覆盖范围。"}' } };
   const cue = await client.suggestHint({}, judgment);
   const hintRequest = requests.findLast(entry => entry.route === '/api/chat');
