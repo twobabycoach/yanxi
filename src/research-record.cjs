@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-const { createHash, randomUUID } = require('crypto');
+const { sha256, randomUUID } = require('./runtime.cjs');
 
 const UUID = '[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}';
 const uuid = new RegExp('^' + UUID + '$', 'i');
@@ -9,10 +9,11 @@ const recallFrames = {
   analysis: { label: '理论分析框架', question: '遇到这类现象，我会从哪几个维度看？它们怎样关联？', answer: '用自己的话列出分析维度、它们的关系和适用条件。', transfer: '换一个现象，这套框架最先帮你看见什么？' },
   outline: { label: '论文大纲', question: '围绕这个研究问题，文章先解决什么，后面的各节怎么接？', answer: '写下文章的推进顺序，以及为什么要这样安排。', transfer: '换一个研究对象，哪一步需要换个顺序？' },
   paragraph: { label: '功能段与句式', question: '碰到同样的写作任务，这一段要完成什么，每句各做什么？', answer: '写出段落的任务和句子的分工。可以用自己的题目试写一句。', transfer: '换成你手里的题目，用这个段落写一句试试。' },
-  argument: { label: '观点论证', question: '我会怎样用证据把这个观点立起来？推理在哪个条件下成立？', answer: '写出观点、证据、两者之间的推理和结论边界。', transfer: '换一条证据，原来的推理还能成立吗？' }
+  argument: { label: '观点论证', question: '我会怎样用证据把这个观点立起来？推理在哪个条件下成立？', answer: '写出观点、证据、两者之间的推理和结论边界。', transfer: '换一条证据，原来的推理还能成立吗？' },
+  contrast: { label: '概念辨析', question: '什么情况下该用 A，什么情况下该用 B？', answer: '写出能区分两者的关键标准，再用自己的话举一个容易混淆的例子。', transfer: '找一个边界案例。哪条信息能帮你判定它属于哪一边？' }
 };
 const recallFrame = key => Object.hasOwn(recallFrames, key) ? recallFrames[key] : undefined;
-const sourceLabels = { wanderread: '漫读', pfr: '研贴', mobile: '手机' };
+const sourceLabels = { wanderread: '漫读', pfr: '研贴', mobile: '手机', obsidian: 'Obsidian 笔记' };
 const reviewScopes = { priority: '当前笔记优先', note: '仅当前笔记', all: '全部到期' };
 const reviewLengths = {
   one: { label: '只做一条', minutes: 2, count: 1 },
@@ -177,8 +178,8 @@ function validResearch(card) {
 }
 
 function researchHash(card) {
-  return createHash('sha256').update(JSON.stringify([card.claim, card.materials.map(material => material.text),
-    card.answer.material, card.answer.decision, card.answer.reason])).digest('hex');
+  return sha256(JSON.stringify([card.claim, card.materials.map(material => material.text),
+    card.answer.material, card.answer.decision, card.answer.reason]));
 }
 
 function researchBlock(card) {

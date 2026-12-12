@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 const { Modal, Notice, TFile } = require('obsidian');
-const { randomUUID } = require('crypto');
-const { open, unlink } = require('fs/promises');
-const { constants } = require('fs');
-const { homedir } = require('os');
-const { join } = require('path');
+const { isMacDesktop, isMobile, randomUUID } = require('./runtime.cjs');
 const { sourceLabels, sourceMaterial, paragraphAt, uuid } = require('./research-record.cjs');
 const { evidenceRoles, captureDraftSelection, locateDraftSelection, rankExcerpts,
   evidenceBlock, evidenceInsertion, readDraftEvidence } = require('./draft-evidence.cjs');
@@ -37,11 +33,11 @@ function focusRange(editor, range) {
   const from = editor.offsetToPos(range.start), to = editor.offsetToPos(range.end);
   editor.setSelection(from, to);
   editor.scrollIntoView({ from, to }, true);
-  editor.focus();
+  if (!isMobile) editor.focus();
 }
 
 function evidenceHighlight(plugin) {
-  if (typeof plugin.registerEditorExtension !== 'function') return () => {};
+  if (isMobile || typeof plugin.registerEditorExtension !== 'function') return () => {};
   const { StateEffect, StateField } = require('@codemirror/state');
   const { Decoration, EditorView } = require('@codemirror/view');
   const flash = StateEffect.define();
@@ -78,6 +74,11 @@ function evidenceHighlight(plugin) {
 }
 
 async function takeEvidence(id) {
+  if (!isMacDesktop || !uuid.test(id)) throw Error('请回到 Mac 上核对漫读原文。');
+  const { open, unlink } = require('fs/promises');
+  const { constants } = require('fs');
+  const { homedir } = require('os');
+  const { join } = require('path');
   const path = join(homedir(), 'Library/Caches/local.wanderread.mac/draft-evidence', id + '.json');
   let file;
   try {
@@ -142,7 +143,7 @@ class DraftEvidenceWorkflow {
     const report = error => new Notice(error.message);
     this.highlight = evidenceHighlight(plugin);
     plugin.addCommand({
-      id: 'draft-evidence', name: '从稿件找回证据',
+      id: 'draft-evidence', name: '从稿件找回证据', icon: 'search',
       editorCheckCallback: (checking, editor, view) => {
         if (view.file?.extension !== 'md' || !editor.getSelection().trim()) return false;
         if (!checking) {
@@ -152,14 +153,14 @@ class DraftEvidenceWorkflow {
       }
     });
     plugin.addCommand({
-      id: 'return-to-evidence-draft', name: '回到刚才的稿句',
+      id: 'return-to-evidence-draft', name: '回到刚才的稿句', icon: 'corner-up-left',
       checkCallback: checking => {
         if (!this.session) return false;
         if (!checking) this.resume(this.session.id).catch(report);
         return true;
       }
     });
-    plugin.registerObsidianProtocolHandler('pfr-evidence-return', ({ id, evidence }) => this.resume(id, evidence).catch(report));
+    if (!isMobile) plugin.registerObsidianProtocolHandler('pfr-evidence-return', ({ id, evidence }) => this.resume(id, evidence).catch(report));
     this.usages.start();
     plugin.register?.(() => { this.dialog?.close(); this.session = null; });
   }
@@ -195,8 +196,8 @@ class DraftEvidenceWorkflow {
 
   async openExcerpt(row, session) {
     if (session !== this.session) return;
-    this.dialog?.close();
     await openSource(this.ui, sourceMaterial(row.entry, row.entry.file).source);
+    if (session === this.session) this.dialog?.close();
   }
 
   async defer(row, session) {
@@ -288,7 +289,7 @@ class DraftEvidenceWorkflow {
       await leaf.openFile(file, { active: true, state: { mode: 'source' } });
     }
     if (!current()) return null;
-    workspace.setActiveLeaf(leaf, { focus: true });
+    workspace.setActiveLeaf(leaf, { focus: !isMobile });
     if (leaf.view?.file !== file || !leaf.view.editor) throw Error('已打开稿件，请切换到编辑视图后重试。');
     return leaf.view.editor;
   }
@@ -441,7 +442,11 @@ class DraftEvidenceModal extends Modal {
       'aria-label': '检索摘录', placeholder: '可换一组关键词，留空按原句查找'
     } });
     search.createEl('button', { text: '查找', attr: { type: 'submit' } });
-    search.addEventListener('submit', event => { event.preventDefault(); void this.search(this.input.value.trim()); });
+    search.addEventListener('submit', event => {
+      event.preventDefault();
+      if (isMobile) this.input.blur();
+      void this.search(this.input.value.trim());
+    });
     const filters = head.createDiv({ cls: 'pfr-evidence-filters', attr: { role: 'group', 'aria-label': '证据关系' } });
     this.filters = new Map();
     for (const [kind, name] of Object.entries({ all: '全部', ...lanes })) {
@@ -547,7 +552,7 @@ class DraftEvidenceModal extends Modal {
       if (signal.aborted) return;
       this.labels = labels;
       this.showRows();
-      this.status.setText((labels.size ? source + '初判 · 点原页核对' : '这批摘录里暂未找到可归类的证据') + partial);
+      this.status.setText((labels.size ? source + '初判 · 请核对出处' : '这批摘录里暂未找到可归类的证据') + partial);
     } catch (error) {
       if (!signal.aborted) this.status.setText('已显示相关摘录 · ' + error.message);
     } finally { if (this.modelJob === job) this.modelJob = null; }
@@ -587,13 +592,18 @@ class DraftEvidenceModal extends Modal {
     card.createEl('p', { cls: 'pfr-evidence-origin', text: source.join(' · ') });
     showPassage(card.createEl('blockquote'), row.passage, label?.quote);
     const actions = card.createDiv({ cls: 'pfr-evidence-actions' });
-    if (wanderURL(row.entry) && process.platform === 'darwin') {
+    const url = webOrigin(row.entry.originURL);
+    if (!isMacDesktop && url) {
+      const link = actions.createEl('a', { cls: 'external-link', attr: { href: url, target: '_blank', rel: 'noopener noreferrer' } });
+      iconLabel(link, 'arrow-up-right', '打开出处');
+    }
+    if (isMacDesktop && wanderURL(row.entry)) {
       button(actions, '核对原页', () => this.workflow.inspect(row, this.session), false, 'arrow-up-right');
     }
-    if (clipboardSource(row.entry) && process.platform === 'darwin') {
+    if (isMacDesktop && clipboardSource(row.entry)) {
       button(actions, '核对出处', () => this.workflow.inspect(row, this.session), false, 'arrow-up-right');
     }
-    button(actions, row.entry.poolId ? '在加工池查看' : '打开摘录笔记',
+    button(actions, row.entry.note ? '回原笔记' : row.entry.poolId ? '在加工池查看' : '打开摘录笔记',
       () => this.workflow.openExcerpt(row, this.session), false, 'book-open');
     button(actions, '留待核', () => this.workflow.defer(row, this.session), false, 'bookmark');
   }

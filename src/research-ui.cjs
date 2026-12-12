@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
 const { Modal, Notice, SuggestModal, MarkdownView, TFile } = require('obsidian');
-const { randomUUID } = require('crypto');
+const { isMobile, isMacDesktop, usesCommandKey, randomUUID } = require('./runtime.cjs');
 const { parseCards } = require('./review-engine.cjs');
 const { decisions, sourceLabels, reviewScopes, reviewLengths, researchOptions, markdownLines, sourcesInNote, sourceMaterial, researchBlock, researchHash,
   draftCapture, anchorDraft, findDraft, draftAnnotation, annotateDraft,
   followUpTimes, localDay, followUpReady, validFollowUp, studyHint, researchBasis } = require('./research-record.cjs');
-const { button, clean, iconLabel, noteLeaf, noteText } = require('./review-view.cjs');
+const { button, clean, iconLabel, noteLeaf, noteText, registerModalShortcut } = require('./review-view.cjs');
 const { readDraftEvidence } = require('./draft-evidence.cjs');
 const { appliedFollowUps, followUpOutstanding, pendingPosition } = require('./draft-overview.cjs');
-const { questionField, hintField, showStudyHint } = require('./review-assist-view.cjs');
+const { questionField, hintField, showStudyHint, reviewAnswerField, answerComparison } = require('./review-assist-view.cjs');
 const { noteLimit, displayName, sourceKey, wanderURL, openWander, clipboardSource } = require('./research-sources.cjs');
 const { poolHost, poolSource } = require('./review-pool.cjs');
 const { studyRows, scopeRows, dueTime, dueRows, pickInterleaved } = require('./review-round.cjs');
-const { presentRecall, recallEdit, ratingButtons } = require('./review-recall.cjs');
+const { presentRecall, recallEdit, ratingButtons, makeReviewTool, clearReviewInput, setReviewInput,
+  startReviewInput, stopReviewInput } = require('./review-recall.cjs');
+const { saveWithReviewFeedback, clearReviewFeedback } = require('./review-feedback.cjs');
 const { openCardShare } = require('./review-share-view.cjs');
 
 function field(parent, label, tag, attributes = {}) {
@@ -73,8 +75,9 @@ async function activeFollowUps(ui, cards) {
   const pending = pendingItems(ui.engine, cards).filter(({ entry }) => !entry.dismissed);
   const paths = [...new Set(pending.filter(({ entry }) => entry.material).map(({ entry }) => entry.file))];
   const states = new Map();
-  for (let start = 0; start < paths.length; start += 12) {
-    await Promise.allSettled(paths.slice(start, start + 12).map(async path => {
+  const batchSize = isMobile ? 3 : 12;
+  for (let start = 0; start < paths.length; start += batchSize) {
+    await Promise.allSettled(paths.slice(start, start + batchSize).map(async path => {
       const file = ui.plugin.app.vault.getAbstractFileByPath(path);
       if (!(file instanceof TFile) || file.stat?.size > noteLimit) return;
       const text = await noteText(ui.plugin, file);
@@ -163,7 +166,7 @@ class FollowUpEditor extends Modal {
       this.ui.refreshDesk?.();
       await this.onSaved?.();
     }, true);
-    question.focus();
+    if (!isMobile) question.focus();
   }
   onClose() { this.cancelAssist?.(); this.onClosed?.(); }
 }
@@ -184,6 +187,7 @@ class ResearchAuthor extends Modal {
     this.formKey = authorKey({ record, pool });
     this.created = record?.created || new Date().toISOString();
     this.materials = (record?.materials || [source || { text: '' }]).map(value => ({ ...value }));
+    registerModalShortcut(this, ['Mod'], 'Enter', () => this.saveButton?.click());
   }
   onOpen() {
     this.closed = false;
@@ -192,7 +196,7 @@ class ResearchAuthor extends Modal {
       this.pauseNotice = null;
       this.draftStatus.textContent = '已接回刚才填写的内容。';
       this.updateDraftControls();
-      (this.lastField || this.claim).focus();
+      if (!isMobile) (this.lastField || this.claim).focus();
       return;
     }
     this.build();
@@ -284,16 +288,9 @@ class ResearchAuthor extends Modal {
       if (this.pool && !this.revise) this.practiceButton = button(actions, '保存并试做', () => this.save(true));
       this.saveButton = button(actions, this.revise ? '保存并继续' : '保存练习', () => this.save(), true);
     }
-    const mac = process.platform === 'darwin';
+    const mac = usesCommandKey;
     this.saveButton.setAttribute('aria-keyshortcuts', mac ? 'Meta+Enter' : 'Control+Enter');
     this.saveButton.setAttribute('title', mac ? '⌘↵' : 'Ctrl+Enter');
-    this.contentEl.onkeydown = event => {
-      if (event.isComposing || event.repeat || event.altKey || event.shiftKey || event.key !== 'Enter'
-        || !(mac ? event.metaKey : event.ctrlKey)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      this.save();
-    };
     this.initial = this.formContent();
     this.updateDraftControls();
     content.addEventListener('input', () => this.updateDraftControls());
@@ -301,7 +298,7 @@ class ResearchAuthor extends Modal {
     content.addEventListener('focusin', event => {
       if (/^(TEXTAREA|SELECT|INPUT)$/.test(event.target?.tagName || '')) this.lastField = event.target;
     });
-    this.claim.focus();
+    if (!isMobile) this.claim.focus();
   }
   formContent() {
     return JSON.stringify([this.claim.value, this.materials.map(({ input, source }) => [input.value, source]),
@@ -506,7 +503,8 @@ function openAuthor(ui, file, context) {
 }
 
 function poolEvidence(entry) {
-  const source = sourceMaterial(poolSource(entry), poolHost);
+  const excerpt = poolSource(entry);
+  const source = sourceMaterial(excerpt, excerpt.file);
   source.text = source.text.slice(0, 3000);
   return source;
 }
@@ -545,6 +543,11 @@ class ResearchSession extends Modal {
       this.started += Date.now() - this.pausedAt;
       this.pausedAt = null;
       this.ui.refreshDesk?.();
+      startReviewInput(this);
+      if (this.advancePending) {
+        await this.run(() => this.next()).catch(error => new Notice(error.message));
+        return;
+      }
       const control = this.returningFromLookup ? this.peekTrigger : this.lastControl;
       if (this.returningFromLookup) {
         this.returningFromLookup = false;
@@ -552,7 +555,9 @@ class ResearchSession extends Modal {
       }
       // The host sets its initial focus after onOpen returns.
       control?.ownerDocument?.defaultView?.requestAnimationFrame(() => {
-        if (!this.closed && control.isConnected && !control.disabled) control.focus();
+        if (!this.closed && control.isConnected && !control.disabled
+          && !(isMobile && control.matches?.('input, textarea, select')))
+          (control.closest('.pfr-recall-scale') || control).focus({ preventScroll: true });
       });
       if (this.pendingRequest !== null) {
         await this.showRequestedPending().catch(error => new Notice(error.message));
@@ -580,6 +585,8 @@ class ResearchSession extends Modal {
   }
   onClose() {
     this.closed = true;
+    stopReviewInput(this);
+    clearReviewFeedback(this);
     this.cancelAssist?.();
     this.ui.refreshDesk?.();
     if (!this.ended) {
@@ -611,9 +618,12 @@ class ResearchSession extends Modal {
     this.pauseForLookup(keepPanel, true);
   }
   frame(indexed, lockScope = false) {
+    this.advancePending = false;
+    clearReviewInput(this);
     this.cancelAssist?.();
     this.cancelAssist = null;
     this.contentEl.empty();
+    if (isMobile) this.contentEl.scrollTop = 0;
     this.peekEl = null;
     const screen = this.screen = this.contentEl.createDiv({ cls: 'pfr-review-screen' });
     const bar = screen.createDiv({ cls: 'pfr-review-bar' });
@@ -711,11 +721,11 @@ class ResearchSession extends Modal {
       button(tools, '查摘录出处', () => this.run(async () => { await openSource(this.ui, entry.material.source); this.pauseForLookup(true); }));
     }
     const inReader = entry.material?.source;
-    if (inReader && wanderURL(inReader) && process.platform === 'darwin') {
+    if (inReader && wanderURL(inReader) && isMacDesktop) {
       button(tools, '回漫读原页', () => this.run(() => this.visitOriginal(inReader, true)));
     } else {
       const saved = this.ui.engine.data.pool?.[inReader?.poolId || poolId];
-      if (saved && clipboardSource(saved) && process.platform === 'darwin')
+      if (saved && clipboardSource(saved) && isMacDesktop)
         button(tools, '核对研贴出处', () => this.run(() => this.visitOriginal(saved, true)));
     }
     button(tools, '安排回看', () => new FollowUpEditor(this.ui, card ? { ...entry, file: card.file } : entry, {
@@ -748,6 +758,9 @@ class ResearchSession extends Modal {
     button(tools, '其他待核', () => this.run(() => this.inspectPending(trigger)));
   }
   async next(indexed) {
+    // A swipe can close the sheet while an answer is being saved. Resume
+    // after the committed card, without advancing past an uncommitted one.
+    this.advancePending = true;
     if (this.closed) return;
     if (this.answers >= this.plan.count || (this.seen.size && Date.now() - this.started >= this.plan.minutes * 60000)) {
       this.finish('这轮已结束');
@@ -761,6 +774,9 @@ class ResearchSession extends Modal {
     const supplied = indexed.cards.filter(card => card.version === 2 && (!this.target || card.id === this.target));
     const preferred = this.preferredFile?.path;
     const keys = this.contextSources = new Set((await this.ui.sources.fromFile(this.preferredFile).catch(() => [])).map(sourceKey));
+    if (preferred) for (const row of this.ui.engine.pool) {
+      if (row.note && this.ui.noteExcerptFile(row)?.path === preferred) keys.add(sourceKey(row));
+    }
     if (this.closed) return;
     const related = card => relatedResearchCard(card, preferred, keys);
     const remaining = supplied.filter(card => !this.seen.has(card.id) && !this.ui.engine.status(card).suspended
@@ -808,19 +824,23 @@ class ResearchSession extends Modal {
       return this.next(newIndex || indexed);
     };
     if (changed) return recallEdit(this.ui, content, card, { run, refresh: nextIndex => this.next(nextIndex), skip: () => advance(false) });
-    return presentRecall(this.ui, content, card, { run, advance, share: () => this.share(card), lookup: async () => {
+    return presentRecall(this.ui, content, card, { modal: this, run, advance, share: () => this.share(card),
+      setCancel: cancel => { this.cancelAssist = cancel; }, lookup: async () => {
       const saved = this.ui.engine.data.pool?.[card.poolId];
       const source = saved || card.origin;
-      if (source && process.platform === 'darwin' && (wanderURL(source) || clipboardSource(source)))
+      if (source && isMacDesktop && (wanderURL(source) || clipboardSource(source)))
         return this.visitOriginal(source);
-      if (card.poolId) await this.ui.openPool(card.poolId);
+      if (saved?.note) await this.ui.openNoteExcerpt(saved);
+      else if (card.poolId) await this.ui.openPool(card.poolId);
       else await this.app.workspace.openLinkText(card.file, '', false);
       this.pauseForLookup();
     } });
   }
   finish(message, indexed, empty = false) {
     if (this.closed) return;
+    clearReviewInput(this);
     this.finished = true;
+    this.advancePending = false;
     if (!indexed) this.contentEl.empty();
     const content = indexed ? this.frame(indexed) : this.contentEl.createDiv({ cls: 'pfr-review-body' });
     const summary = content.createDiv({ cls: 'pfr-review-empty' });
@@ -853,11 +873,15 @@ class ResearchSession extends Modal {
     this.busy = true;
     try { await action(); } finally { this.busy = false; }
   }
-  async share(card) {
-    const opened = Date.now();
-    try { await openCardShare(this.ui, card); }
-    finally { this.started += Date.now() - opened; }
+  async outsideReview(work) {
+    this.externalSince = Date.now();
+    try { return await work(); }
+    finally {
+      this.started += Date.now() - this.externalSince;
+      this.externalSince = null;
+    }
   }
+  share(card) { return this.outsideReview(() => openCardShare(this.ui, card)); }
   reviewEdit(card, indexed) {
     this.finished = false;
     const content = this.frame(indexed);
@@ -890,11 +914,9 @@ class ResearchSession extends Modal {
     }
     if (this.closed) return;
     const expected = { id: card.id, hash: card.hash, revision };
-    const started = Date.now();
-    const saved = await new Promise(finish => {
+    const saved = await this.outsideReview(() => new Promise(finish => {
       new ResearchAuthor(this.ui, file, { record, raw, pool, revise: { expected, finish } }).open();
-    });
-    this.started += Date.now() - started;
+    }));
     if (!saved || this.closed) return;
     const { indexed, current: updated } = await this.ui.cardForRating(card.id, researchHash(saved[0]), 2);
     if (!pool && this.ui.engine.status(updated).changed) {
@@ -925,23 +947,33 @@ class ResearchSession extends Modal {
         materials.hidden = false;
       }, false, 'quote');
     }
-    content.createEl('p', { cls: 'pfr-context pfr-own-words', text: '先用自己的话说出判断和理由。' });
-    showStudyHint(content, card);
+    const response = reviewAnswerField(content, '用自己的话说说证据能支持到哪里。写一句，也可以口头答。');
+    let hintSeen = false;
+    const hint = showStudyHint(content, [card.hint], () => { hintSeen = true; });
     const compare = content.createDiv({ cls: 'pfr-research-actions' });
     const result = content.createDiv({ cls: 'pfr-judgment', attr: { 'aria-live': 'polite' } });
     result.hidden = true;
     const ratings = content.createDiv();
     const tools = content.createDiv({ cls: 'pfr-source-actions pfr-handoff' });
+    const targets = {};
     const reveal = button(compare, '对照我的判断', () => {
       if (compare.hidden) return;
       compare.hidden = true;
+      hintSeen ||= hint?.open === true;
+      if (hint) hint.hidden = true;
+      if (isMobile) response.blur?.();
+      response.readOnly = true;
+      response.parentElement.hidden = !response.value.trim();
       if (this.scopeSelect) this.scopeSelect.disabled = true;
-      this.result(card, revision, result, ratings, tools);
+      this.reviewPad?.reset();
+      this.result(card, revision, result, ratings, tools, { answer: response.value, hintSeen, targets });
     }, true);
-    button(tools, '跳过', () => this.run(async () => { this.seen.add(card.id); await this.next(); }));
-    button(tools, '待核', () => this.run(() => this.defer(card, revision)), false, 'bookmark');
-    button(tools, '调整题目', () => this.run(() => this.reviseCurrent(card, revision)), false, 'file-pen-line');
-    reveal.focus();
+    const skip = makeReviewTool(this.ui, tools, '跳过', () => this.run(async () => { this.seen.add(card.id); await this.next(); }), 'skip');
+    const pause = makeReviewTool(this.ui, tools, '待核', () => this.run(() => this.defer(card, revision)), 'pause');
+    makeReviewTool(this.ui, tools, '调整题目', () => this.run(() => this.reviseCurrent(card, revision)), 'edit');
+    setReviewInput(this, content, { reveal: () => compare.hidden ? null : reveal, ratings, hint: () => hint,
+      skip: () => skip, pause: () => pause, source: () => targets.source, share: () => targets.share });
+    if (!isMobile) reveal.focus();
   }
   async fresh(card, revision) {
     const { indexed, current } = await this.ui.cardForRating(card.id, card.hash, 2);
@@ -957,22 +989,31 @@ class ResearchSession extends Modal {
     new Notice('已转为待核。可从练习所在笔记恢复。');
     await this.next(indexed);
   }
-  result(card, revision, result, ratings, tools) {
+  result(card, revision, result, ratings, tools, { answer, hintSeen, targets }) {
     result.hidden = false;
     result.createEl('p', { cls: 'pfr-context', text: '我当时的判断' });
-    result.createEl('p', { text: judgmentText(card) });
-    ratingButtons(this.ui, ratings, card, grade => this.run(async () => {
-      const { indexed, current } = await this.fresh(card, revision);
-      await this.ui.engine.rate(current, grade, revision);
+    const reference = judgmentText(card);
+    result.createEl('p', { text: reference });
+    this.cancelAssist = answerComparison(result, this.ui, { question: card.claim, reference, answer });
+    ratingButtons(this.ui, ratings, card, (grade, recall) => this.run(async () => {
+      const indexed = await saveWithReviewFeedback(this, recall.outcome, async () => {
+        const { indexed, current } = await this.fresh(card, revision);
+        await this.ui.engine.rate(current, grade, revision, new Date(), undefined, recall);
+        return indexed;
+      });
       this.answers++;
       this.seen.add(card.id);
       await this.next(indexed);
-    }));
-    addSourceActions(tools, card, (source, material, trigger) => this.run(() => this.inspectSource(source, material, trigger)));
+    }), { hintSeen, answerStart: result });
+    targets.source = addSourceActions(tools, card, (source, material, trigger) => this.run(async () => {
+      if (source.kind !== 'obsidian') return this.inspectSource(source, material, trigger);
+      await openSource(this.ui, source);
+      this.pauseForLookup();
+    }), this.ui);
     if (card.draft) {
       const draft = button(tools, '带回稿件', () => this.run(() => this.inspectDraft(card, revision, draft)), false, 'file-pen-line');
     }
-    button(tools, '分享这张卡', () => this.run(() => this.share(card)), false, 'share');
+    targets.share = makeReviewTool(this.ui, tools, '分享这张卡', () => this.run(() => this.share(card)), 'share');
     const practice = button(tools, '试一份新材料', () => this.run(() => this.chooseNewMaterial(card, practice)), false, 'layers');
   }
   async chooseNewMaterial(card, trigger) {
@@ -1062,9 +1103,9 @@ class ResearchSession extends Modal {
         await openSource(this.ui, source); this.pauseForLookup();
         }), true, 'arrow-up-right');
       else button(actions, '重新查找', () => act(locate));
-      if (wanderURL(source) && process.platform === 'darwin') {
+      if (wanderURL(source) && isMacDesktop) {
         button(actions, '回漫读原页', () => act(() => this.visitOriginal(source)));
-      } else if (entry?.poolId && clipboardSource(entry) && process.platform === 'darwin') {
+      } else if (entry?.poolId && clipboardSource(entry) && isMacDesktop) {
         button(actions, '核对研贴出处', () => act(() => this.visitOriginal(entry)));
       }
     };
@@ -1117,7 +1158,7 @@ async function openNoteAt(plugin, file, position, { preferredLeaf, select = fals
     await leaf.openFile(file, { active: true, ...(position ? { state: { mode: 'source' } } : {}) });
   if (!position) return;
   await workspace.revealLeaf?.(leaf);
-  workspace.setActiveLeaf?.(leaf, { focus: true });
+  workspace.setActiveLeaf?.(leaf, { focus: !isMobile });
   const editor = leaf.view?.editor;
   if (!editor) throw Error('打开了笔记，当前窗口无法定位到选段。');
   const range = position(editor.getValue());
@@ -1126,7 +1167,7 @@ async function openNoteAt(plugin, file, position, { preferredLeaf, select = fals
   if (select) editor.setSelection(from, to);
   else editor.setCursor(from);
   editor.scrollIntoView({ from, to }, true);
-  editor.focus?.();
+  if (!isMobile) editor.focus?.();
 }
 
 async function openSource(ui, source, options) {
@@ -1139,22 +1180,28 @@ async function openSource(ui, source, options) {
   };
   const { entry, issue } = await ui.sources.resolve(source, options);
   if (!entry) throw Error(issue);
+  if (entry.note) return ui.openNoteExcerpt(entry);
   if (entry.poolId) return ui.openPool(entry.poolId);
   await openNoteAt(ui.plugin, entry.file, locate);
 }
 
-function addSourceActions(tools, card, onSource) {
+function addSourceActions(tools, card, onSource, ui) {
   const sources = new Map();
   for (const material of card.materials) {
     if (material.source) sources.set(sourceKey(material.source), material);
   }
+  let first;
   for (const material of sources.values()) {
     const { source } = material;
     const sameKind = [...sources.values()].filter(value => value.source.kind === source.kind).length;
     const context = sameKind > 1 ? ' · ' + displayName(source) : '';
-    const trigger = button(tools, '查' + sourceLabels[source.kind] + '出处' + context,
-      () => onSource(source, material, trigger), false, source.kind === 'wanderread' ? 'book-open' : 'quote');
+    const label = source.kind === 'obsidian' ? '回原笔记' : '查' + sourceLabels[source.kind] + '出处';
+    const activate = () => onSource(source, material, trigger);
+    const trigger = ui ? makeReviewTool(ui, tools, label + context, activate, 'source', { bind: !first })
+      : button(tools, label + context, activate, false, source.kind === 'wanderread' ? 'book-open' : 'quote');
+    first ??= trigger;
   }
+  return first;
 }
 
 async function openDraft(plugin, card) {

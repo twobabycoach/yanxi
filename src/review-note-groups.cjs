@@ -39,7 +39,8 @@ class NoteReviewGroups {
     const [sources, local] = await Promise.all([this.ui.sources.fromFile(file), this.ui.readResearchCards(file)]);
     const keys = new Set(sources.map(sourceKey));
     const { engine } = this.ui;
-    const pools = new Map(engine.pool.filter(row => keys.has(sourceKey(row))).map(row => [row.id, row]));
+    const pools = new Map(engine.pool.filter(row => keys.has(sourceKey(row)) || (row.note
+      && (row.note.archivePath === file.path || this.ui.noteExcerptFile(row)?.path === file.path))).map(row => [row.id, row]));
     const cards = distinctCards([...local, ...engine.poolCards.filter(card => pools.has(card.poolId))]).cards;
     const groups = new Map();
     for (const card of cards) {

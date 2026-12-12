@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-const { randomUUID } = require('crypto');
+const { randomUUID } = require('./runtime.cjs');
 const { readDraftEvidence, previewOf } = require('./draft-evidence.cjs');
 const { findDraft, followUpReady, localDay, markdownLines, uuid } = require('./research-record.cjs');
 

@@ -20,6 +20,14 @@ function button(parent, text, action, primary = false, icon) {
   return control;
 }
 
+function registerModalShortcut(modal, modifiers, key, action) {
+  modal.scope.register(modifiers, key, event => {
+    if (modal.closed || event.isComposing) return;
+    if (!event.repeat) action();
+    return false;
+  });
+}
+
 function clean(plugin, file, disk) {
   for (const leaf of plugin.app.workspace.getLeavesOfType('markdown')) {
     if (leaf.view.file?.path === file.path && leaf.view.editor && leaf.view.getMode?.() !== 'preview'
@@ -40,4 +48,4 @@ function noteText(plugin, file, preferred) {
   return view?.getMode?.() !== 'preview' && view?.editor ? view.editor.getValue() : vault.cachedRead(file);
 }
 
-module.exports = { render, button, clean, iconLabel, noteLeaf, noteText };
+module.exports = { render, button, clean, iconLabel, noteLeaf, noteText, registerModalShortcut };

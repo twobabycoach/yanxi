@@ -25,7 +25,7 @@ function studyRows(cards, pool) {
     const entry = entries.get(card.poolId) || linked;
     const item = entry?.item || source?.item;
     const web = webDocument(entry?.originURL);
-    const documentKey = item ? itemKey(item)
+    const documentKey = entry?.note ? 'note/' + entry.note.path : item ? itemKey(item)
       : entry?.citekey ? 'cite/' + entry.citekey
         : entry?.pdfPath ? 'pdf/' + entry.pdfPath
           : web ? 'web/' + web : entry ? 'pool/' + entry.id : 'note/' + card.file;

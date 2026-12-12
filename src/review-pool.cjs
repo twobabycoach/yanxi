@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-const { createHash, randomUUID } = require('crypto');
+const { isMobile, randomUUID, sha256 } = require('./runtime.cjs');
 const { uuid, sourceLabels } = require('./research-record.cjs');
 
 const poolPath = '研习/加工池.md';
@@ -13,6 +13,7 @@ const bounded = (value, limit) => typeof value === 'string' && value.length <= l
 const short = (value, limit) => bounded(value, limit) ? value.trim() : '';
 const uuidString = value => typeof value === 'string' && uuid.test(value);
 const blank = '〔…〕';
+const clozePassageLimit = 4000;
 
 function webOrigin(value) {
   if (!bounded(value, 2048) || /[\r\n\0]/.test(value)) return '';
@@ -28,7 +29,7 @@ const webDocument = value => webOrigin(value).split('#', 1)[0];
 function poolEntry(request) {
   const supported = request.version === 1 || (request.version === 2 && request.referenceTranslation != null);
   if (!supported || request.kind !== acceptedKind || !uuidString(request.id)
-    || !Object.hasOwn(sourceLabels, request.source)
+    || !Object.hasOwn(sourceLabels, request.source) || request.source === 'obsidian'
     || (request.source === 'wanderread' && !uuidString(request.item))
     || !bounded(request.text, 48_000) || (!request.text.trim() && request.image !== true)) {
     throw Error('这条摘录的内容或出处不完整。');
@@ -66,8 +67,7 @@ function poolEntry(request) {
 }
 
 function clipboardFingerprint(entry) {
-  return entry.clipboardFingerprint || createHash('sha256')
-    .update(entry.clipboardApp + '\0' + entry.text.trim()).digest('hex');
+  return entry.clipboardFingerprint || sha256(entry.clipboardApp + '\0' + entry.text.trim());
 }
 
 function poolSource(entry) {
@@ -75,7 +75,8 @@ function poolSource(entry) {
     title: entry.title, locator: entry.locator, citekey: entry.citekey, originURL: entry.originURL,
     clipboardApp: entry.clipboardApp, sourceBundleID: entry.sourceBundleID,
     capturedAt: entry.capturedAt, receivedAt: entry.receivedAt,
-    file: { path: poolPath, basename: entry.title || sourceLabels[entry.kind] + '摘录' } };
+    note: entry.note,
+    file: { path: entry.note?.path || poolPath, basename: entry.title || sourceLabels[entry.kind] + '摘录' } };
 }
 
 function mobileEntry(note) {
@@ -86,7 +87,7 @@ function mobileEntry(note) {
   const text = note.slice(metadata.length);
   if (!bounded(text, 48_000) || (!text.trim() && !originURL)) return null;
   // The identifier travels inside the note, including in renamed sync copies.
-  const hash = createHash('sha256').update('yanxi-mobile\0' + capture).digest('hex');
+  const hash = sha256('yanxi-mobile\0' + capture);
   const id = [hash.slice(0, 8), hash.slice(8, 12), '5' + hash.slice(13, 16), '8' + hash.slice(17, 20), hash.slice(20, 32)].join('-');
   const linkOnly = !text.trim();
   return {
@@ -102,7 +103,7 @@ function mobileEntry(note) {
 
 function validCloze(cloze) {
   if (Array.isArray(cloze?.blanks)) {
-    if (!bounded(cloze.text, 1600) || cloze.blanks.length < 2) return false;
+    if (!bounded(cloze.text, clozePassageLimit) || cloze.blanks.length < 2) return false;
     let end = 0, context = '';
     for (const range of cloze.blanks) {
       if (!range || !Number.isInteger(range.start) || !Number.isInteger(range.end)
@@ -114,8 +115,9 @@ function validCloze(cloze) {
     }
     return Boolean((context + cloze.text.slice(end)).trim());
   }
-  return bounded(cloze?.before, 1600) && bounded(cloze?.after, 1600)
+  return bounded(cloze?.before, clozePassageLimit) && bounded(cloze?.after, clozePassageLimit)
     && bounded(cloze?.answer, 100) && Boolean(cloze.answer.trim())
+    && cloze.before.length + cloze.after.length + cloze.answer.length <= clozePassageLimit
     && Boolean((cloze.before + cloze.after).trim()) && bounded(cloze.hint, 100);
 }
 
@@ -149,13 +151,15 @@ function clozeParts(cloze) {
   return parts;
 }
 
-function clozeHint(cloze) {
-  return cloze.blanks
-    ? cloze.blanks.flatMap((range, index) => range.hint ? ['〔' + (index + 1) + '〕' + range.hint] : []).join(' · ')
-    : cloze.hint;
+function clozeHints(cloze) {
+  if (cloze.blanks) return cloze.blanks.flatMap((range, index) => range.hint ? ['〔' + (index + 1) + '〕' + range.hint] : []);
+  return cloze.hint ? [cloze.hint] : [];
 }
 
+const clozeHint = cloze => clozeHints(cloze).join(' · ');
+
 function markCloze(sentence, ranges, start, end) {
+  if (sentence.length > clozePassageLimit) throw Error('请把练习范围缩到 ' + clozePassageLimit + ' 字以内。');
   const selected = sentence.slice(start, end);
   const answer = selected.trim();
   if (!answer) throw Error('先选中要挖空的词或短语。');
@@ -202,6 +206,8 @@ class PoolReceiver {
     return this.receiving;
   }
   async readSources() {
+    // The Mac bridge owns its private queue and acknowledgements, even in a synced vault.
+    if (isMobile) return this.readMobileInbox();
     const results = await Promise.allSettled([this.readInbox(), this.readMobileInbox()]);
     const failure = results.find(result => result.status === 'rejected');
     if (failure) throw failure.reason;
@@ -221,9 +227,17 @@ class PoolReceiver {
       try { note = await adapter.read(path); } catch (_) { continue; }
       const entry = mobileEntry(note);
       if (entry) batch.push({ path, name, note, entry });
-      if (batch.length >= 60) break;
+      // Mobile uses event-driven intake, so a single refresh must drain the
+      // complete listing. Bound memory without waiting for another foreground.
+      if (batch.length >= 60) {
+        if (!isMobile) break;
+        await this.importMobileBatch(batch.splice(0));
+      }
     }
-    if (!batch.length) return;
+    if (batch.length) await this.importMobileBatch(batch);
+  }
+  async importMobileBatch(batch) {
+    const { adapter } = this.plugin.app.vault;
     const engine = this.plugin.reviewUI.engine;
     const result = await engine.importPool(batch.map(item => item.entry));
     if (result.changed) this.plugin.reviewUI.refreshDesk();
@@ -284,4 +298,5 @@ class PoolReceiver {
   }
 }
 
-module.exports = { poolPath, poolHost, mobileInbox, poolEntry, poolSource, clipboardFingerprint, webOrigin, webDocument, validCloze, clozeCard, combinedCloze, clozeParts, clozeLine, clozeHint, markCloze, shiftClozes, PoolReceiver };
+module.exports = { poolPath, poolHost, mobileInbox, poolEntry, poolSource, clipboardFingerprint, webOrigin, webDocument, clozePassageLimit, validCloze,
+  clozeCard, combinedCloze, clozeParts, clozeLine, clozeHint, clozeHints, markCloze, shiftClozes, PoolReceiver };

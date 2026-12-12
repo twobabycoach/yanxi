@@ -1,8 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 const { Setting, SecretComponent, FuzzySuggestModal } = require('obsidian');
+const { isMobile } = require('./runtime.cjs');
 const { cloudProviders, cloudProtocols, cloudAssistOptions, cloudConfiguration, cloudEndpoint, cloudReady } = require('./cloud-review-assist.cjs');
 
 const providerNames = Object.fromEntries(Object.entries(cloudProviders).map(([id, preset]) => [id, preset.name]));
+
+function apiEntry(control, label, inputMode = 'text') {
+  const input = control.inputEl;
+  input.addClass('pfr-cloud-entry');
+  input.setAttribute('aria-label', label);
+  input.setAttribute('inputmode', inputMode);
+  input.setAttribute('autocapitalize', 'none');
+  input.setAttribute('autocorrect', 'off');
+  input.setAttribute('spellcheck', 'false');
+}
 
 function openModelPicker(app, names, select) {
   const picker = new class extends FuzzySuggestModal {
@@ -100,11 +111,11 @@ function displayCloudSettings(tab, ui, section, state) {
         });
         select.selectEl.setAttribute('aria-label', '自定义 API 格式');
       });
-    new Setting(profile).setName('API 地址').setDesc(cloudProtocols[draft.protocol] + ' · HTTPS')
+    new Setting(profile).setName('API 地址').setDesc(cloudProtocols[draft.protocol] + ' · HTTPS'
+      + (isMobile && id === 'custom' ? '。请使用允许跨域访问、无需重定向的地址。' : ''))
       .addText(control => {
         address = control.setPlaceholder(preset.endpoint || 'https://…').setValue(draft.endpoint);
-        control.inputEl.setAttribute('aria-label', '云端 API 地址');
-        control.inputEl.addClass('pfr-cloud-entry');
+        apiEntry(control, '云端 API 地址', 'url');
         control.onChange(value => {
           const changed = cloudEndpoint(value, draft.protocol) !== configuration().endpoint;
           draft.endpoint = value;
@@ -124,15 +135,13 @@ function displayCloudSettings(tab, ui, section, state) {
     if (draft.protocol === 'claude') new Setting(profile).setName('工作区 ID').setDesc('组织通用密钥需要填写，工作区专用密钥可留空。')
       .addText(control => {
         workspace = control.setPlaceholder('wrkspc_…').setValue(draft.workspaceId ?? '');
-        control.inputEl.addClass('pfr-cloud-entry');
-        control.inputEl.setAttribute('aria-label', 'Claude 工作区 ID');
+        apiEntry(control, 'Claude 工作区 ID');
         control.onChange(value => { draft.workspaceId = value; change(); });
       });
     new Setting(profile).setName('模型 ID')
       .addText(control => {
         model = control.setPlaceholder('填写模型 ID').setValue(draft.model);
-        control.inputEl.setAttribute('aria-label', '云端模型 ID');
-        control.inputEl.addClass('pfr-cloud-entry');
+        apiEntry(control, '云端模型 ID');
         control.onChange(value => { draft.model = value; change(); });
       }).addButton(button => {
         modelButton = button.setButtonText('查找模型').onClick(() => run('正在获取模型列表…', async (options, signal) => {
