@@ -5,6 +5,8 @@ const { resolve } = require('node:path');
 const root = resolve(__dirname, '..');
 const modules = [
   "main.source.cjs",
+  "runtime.cjs",
+  "review-storage.cjs",
   "review-ui.cjs",
   "research-ui.cjs",
   "review-view.cjs",
@@ -17,6 +19,10 @@ const modules = [
   "review-round.cjs",
   "review-round-view.cjs",
   "review-recall.cjs",
+  "review-gamepad.cjs",
+  "review-gamepad-settings.cjs",
+  "review-feedback.cjs",
+  "review-theme.cjs",
   "review-share.cjs",
   "review-share-layout.cjs",
   "review-share-view.cjs",
