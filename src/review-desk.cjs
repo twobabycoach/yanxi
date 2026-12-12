@@ -121,9 +121,8 @@ class ReviewDesk extends ItemView {
           : waiting ? '手边有新的摘录'
             : indexed.cards.length ? '暂时没有到期练习' : '从手边留一个判断' });
     const actions = focus.createDiv({ cls: 'pfr-desk-actions' });
-    if (paused) button(actions, '继续本轮', () => this.ui.startRound(), true, 'arrow-right');
-    else {
-      if (due) button(actions, '开始复习', () => this.ui.startRound(), true, 'arrow-right');
+    button(actions, paused ? '继续复习' : '开始复习', () => this.ui.startRound(), paused || due > 0, 'arrow-right');
+    if (!paused) {
       if (pending) button(actions, '接着查', () => this.ui.openResearch(file, pending.entry.id), !due, 'bookmark');
       if (!due && !pending && waiting) {
         const latest = awaiting.reduce((a, b) => a.receivedAt >= b.receivedAt ? a : b);
@@ -202,7 +201,8 @@ class ReviewDesk extends ItemView {
       const caption = dateLabel(day.date) + '，作答 ' + day.count + ' 次';
       const cell = grid.createEl('button', { cls: 'pfr-calendar-day', attr: {
         type: 'button', title: caption, 'aria-label': caption, 'aria-pressed': String(day.key === this.selectedDay),
-        'data-level': String(heatLevel(day.count))
+        'data-level': String(heatLevel(day.count)),
+        ...(day.key === stats.today && { 'aria-current': 'date' })
       } });
       cell.tabIndex = day.key === (this.selectedDay || stats.today) ? 0 : -1;
       cell.addEventListener('focus', () => focusDay(day, cell));

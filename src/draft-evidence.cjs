@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 const { sourceMaterial, paragraphAt, markdownLines, sourcesInNote, uuid } = require('./research-record.cjs');
-const { createHash } = require('crypto');
+const { sha256: fingerprint, utf8Length } = require('./runtime.cjs');
 const { webOrigin } = require('./review-pool.cjs');
 
 const evidenceRoles = { support: '支持', limit: '限定条件', counter: '可能反例' };
 const ignored = new Set(['研究', '结论', '本文', '我们', '可以', '能够', '是否', '说明', '表明', '这一', '这项', '一个', '以及', '对于', 'the', 'and', 'with', 'that', 'this']);
 const contextLength = 72;
-const fingerprint = text => createHash('sha256').update(text).digest('hex');
 
 function terms(text) {
   const result = new Set();
@@ -23,17 +22,23 @@ function terms(text) {
   return result;
 }
 
-function captureDraftSelection(editor) {
+function captureTextSelection(editor, limit) {
   const text = editor.getValue();
   const from = editor.posToOffset(editor.getCursor('from'));
   const to = editor.posToOffset(editor.getCursor('to'));
   const raw = text.slice(from, to);
   const claim = raw.trim();
-  if (!claim || claim.length > 2000) throw Error('请选中要找证据的那一句稿件。');
+  if (!claim || claim.length > limit) return null;
   const start = from + raw.length - raw.trimStart().length;
   const end = start + claim.length;
   return { claim, start, end, digest: fingerprint(text),
     before: text.slice(Math.max(0, start - contextLength), start), after: text.slice(end, end + contextLength) };
+}
+
+function captureDraftSelection(editor) {
+  const captured = captureTextSelection(editor, 2000);
+  if (!captured) throw Error('请选中要找证据的那一句稿件。');
+  return captured;
 }
 
 function locateDraftSelection(text, anchor, { requireContext = false } = {}) {
@@ -59,7 +64,7 @@ const folio = '(?:[IVXLCDMivxlcdm]+|[A-Za-z]*[-.]?[0-9]+[A-Za-z]?)';
 const printedLocator = new RegExp('^(?:p\\. ' + folio + '|pp\\. ' + folio + '–' + folio + ')$');
 
 function citationFor(key, locator) {
-  if (typeof key !== 'string' || Buffer.byteLength(key, 'utf8') > 240 || !/[\p{L}\p{N}]/u.test(key)
+  if (typeof key !== 'string' || utf8Length(key) > 240 || !/[\p{L}\p{N}]/u.test(key)
       || !/^[\p{L}\p{N}\p{M}_:.#$%&+?<>~\/-]+$/u.test(key)) return '';
   const bare = /^[\p{L}\p{N}\p{M}_]+(?:[:.#$%&+?<>~\/-][\p{L}\p{N}\p{M}_]+)*$/u.test(key);
   return '[@' + (bare ? key : '{' + key + '}') + (printedLocator.test(locator) ? ', ' + locator : '') + ']';
@@ -298,5 +303,5 @@ function evidenceMatches(reply, candidates) {
   return labels;
 }
 
-module.exports = { evidenceRoles, captureDraftSelection, locateDraftSelection, rankExcerpts, evidenceMatches,
+module.exports = { evidenceRoles, captureTextSelection, captureDraftSelection, locateDraftSelection, literalMarkdown, rankExcerpts, evidenceMatches,
   evidenceBlock, evidenceInsertion, draftUsages, readDraftEvidence, previewOf };

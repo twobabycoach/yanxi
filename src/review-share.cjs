@@ -16,8 +16,8 @@ function shareText(text = '') {
     .replace(/^ {0,3}(?:#{1,6}\s+|>\s?)/gm, '')
     .replace(/^[ \t]*(?:[-*+]\s+)(?=\S)/gm, '• ')
     .replace(/^(?:```|~~~)[\w-]*\s*$/gm, '')
-    .replace(/(`+)([^`\n]+)\1|\*\*([^*\n]+)\*\*|__([^_\n]+)__|==([^=\n]+)==|(?<![\p{L}\p{N}*\\])\*([^*\s][^*\n]*?)\*(?![\p{L}\p{N}*])/gu,
-      (_, codeMark, code, bold, strong, highlight, italic) => code ?? bold ?? strong ?? highlight ?? italic)
+    .replace(/(`+)([^`\n]+)\1|\*\*([^*\n]+)\*\*|__([^_\n]+)__|==([^=\n]+)==|(^|[^\p{L}\p{N}*\\])\*([^*\s][^*\n]*?)\*(?![\p{L}\p{N}*])/gu,
+      (_, codeMark, code, bold, strong, highlight, prefix, italic) => code ?? bold ?? strong ?? highlight ?? (prefix + italic))
     .replace(/<br\s*\/?>/gi, '\n')
     .trim();
 }

@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 const { Modal, SuggestModal } = require('obsidian');
-const { writeFile } = require('fs/promises');
-const { Buffer } = require('buffer');
-const { randomUUID } = require('crypto');
-const { join } = require('path');
+const { isMobile, randomUUID } = require('./runtime.cjs');
 const { button, iconLabel } = require('./review-view.cjs');
 const { studyRows } = require('./review-round.cjs');
 const { cardKind, shareText, shareContent, shareSourceFields, shareCardFields, shareFooter } = require('./review-share.cjs');
@@ -21,7 +18,9 @@ async function copyImage(win, png) {
     catch (_) { /* Some Obsidian releases only provide the desktop clipboard. */ }
   }
   const blob = await png;
+  if (isMobile) throw Error('暂时无法复制图片，请点「存到库中」。');
   try {
+    const { Buffer } = require('buffer');
     const { clipboard, nativeImage } = require('electron');
     const image = nativeImage.createFromBuffer(Buffer.from(await blob.arrayBuffer()));
     if (image.isEmpty()) throw Error('PNG is empty');
@@ -29,14 +28,25 @@ async function copyImage(win, png) {
   } catch (_) { throw Error('暂时无法复制图片，可以保存为 PNG。'); }
 }
 
-async function saveImage(win, png, filename) {
+async function saveImage(win, png, filename, plugin) {
   const blob = await png;
+  if (isMobile) {
+    const path = '研习/分享卡/' + filename.replace(/\.png$/, '-' + randomUUID().slice(0, 8) + '.png');
+    try {
+      await plugin.folders(path);
+      await plugin.app.vault.createBinary(path, await blob.arrayBuffer());
+    } catch (_) { throw Error('保存失败，请检查笔记库的写入权限和可用空间。'); }
+    return '已保存至 ' + path;
+  }
   let remote;
   try {
     const electron = require('@electron/remote');
     if (electron.dialog?.showSaveDialog) remote = electron;
   } catch (_) { /* Older desktop releases may not expose a native save dialog. */ }
   if (remote) {
+    const { join } = require('path');
+    const { writeFile } = require('fs/promises');
+    const { Buffer } = require('buffer');
     const { canceled, filePath } = await remote.dialog.showSaveDialog(remote.getCurrentWindow(), {
       title: '保存知识卡', defaultPath: join(remote.app.getPath('downloads'), filename),
       filters: [{ name: 'PNG 图片', extensions: ['png'] }]
@@ -130,10 +140,10 @@ class ShareCardModal extends Modal {
     const footer = this.contentEl.createDiv({ cls: 'pfr-share-footer' });
     this.status = footer.createEl('span', { cls: 'pfr-context', attr: { role: 'status' } });
     const actions = footer.createDiv({ cls: 'pfr-research-actions' });
-    this.save = button(actions, '保存 PNG', () => this.export(false), false, 'download');
-    this.copy = button(actions, '复制图片', () => this.export(true), true, 'copy');
+    this.save = button(actions, isMobile ? '存到库中' : '保存 PNG', () => this.export('save'), false, 'download');
+    this.primary = button(actions, '复制图片', () => this.export(this.shareFile ? 'share' : 'copy'), true, 'copy');
     this.paint();
-    this.copy.focus();
+    if (!isMobile) this.primary.focus();
     this.loadSources();
   }
   async loadSources() {
@@ -166,7 +176,7 @@ class ShareCardModal extends Modal {
     const fields = shareFooter([...this.sourceFields, ...this.cardFields], this.selected);
     const basis = this.selected.has('basis');
     try {
-      renderShareCard(this.canvas, this.cardText, fields, this.layout, basis, this.format);
+      renderShareCard(this.canvas, this.cardText, fields, this.layout, basis, this.format, { mobile: isMobile });
       const { prompt, question, decision, answer } = this.cardText;
       this.caption.textContent = ['问题', prompt, question, '答案', decision, answer, basis && this.cardText.basis,
         ...Object.values(fields)].filter(Boolean).join('\n');
@@ -178,34 +188,76 @@ class ShareCardModal extends Modal {
     }
     this.canvas.hidden = this.previewError;
     this.zoom.disabled = this.previewError;
-    this.copy.disabled = this.save.disabled = this.previewError || this.exporting === true;
+    this.shareFile = this.preparing = null;
+    if (isMobile && !this.previewError) this.prepareMobileImage();
+    this.updateActions();
   }
-  async export(copy) {
-    if (this.exporting || this.previewError) return;
-    this.exporting = true;
-    this.copy.disabled = this.save.disabled = true;
-    this.status.textContent = '正在生成 PNG…';
+  filename() {
+    return '研习知识卡-' + templates[this.layout].name + (this.format === 'portrait' ? '-竖版' : '') + '.png';
+  }
+  updateActions() {
+    this.primary.disabled = this.save.disabled = !!(this.previewError || this.preparing || this.exporting);
+    if (!isMobile) return;
+    const win = this.canvas.ownerDocument.defaultView;
+    const share = this.shareFile || this.preparing;
+    this.primary.hidden = !(share || (win.ClipboardItem && win.navigator.clipboard?.write));
+    iconLabel(this.primary, share ? 'share' : 'copy', share ? '分享图片' : '复制图片');
+    this.save.classList.toggle('mod-cta', this.primary.hidden);
+  }
+  async prepareMobileImage() {
+    const win = this.canvas.ownerDocument.defaultView;
+    const { navigator } = win;
+    if (!win.File || !navigator.share || !navigator.canShare) return;
+
+    // WebKit needs the share call in the original tap. Encode before enabling
+    // the button and discard results from a previous layout or field selection.
+    const pending = this.preparing = pngBlob(this.canvas);
     try {
-      const png = pngBlob(this.canvas);
+      const blob = await pending;
+      if (this.preparing !== pending) return;
+      const file = new win.File([blob], this.filename(), { type: 'image/png' });
+      if (navigator.canShare({ files: [file] })) this.shareFile = file;
+    } catch (_) { /* A fresh PNG can still be generated on save. */ }
+    finally {
+      if (this.preparing === pending) {
+        this.preparing = null;
+        this.updateActions();
+      }
+    }
+  }
+  async export(action) {
+    if (this.exporting || this.previewError || this.preparing || this.closed) return;
+    this.exporting = true;
+    this.primary.disabled = this.save.disabled = true;
+    this.status.textContent = action === 'share' ? '正在分享…' : '正在生成 PNG…';
+    try {
       const win = this.canvas.ownerDocument.defaultView;
       let message;
-      if (copy) {
-        await copyImage(win, png);
+      if (action === 'share') {
+        try {
+          await win.navigator.share({ files: [this.shareFile] });
+          message = '已分享图片';
+        } catch (error) {
+          if (error.name !== 'AbortError') throw Error('系统分享暂时不可用，请点「存到库中」。');
+        }
+      } else if (action === 'copy') {
+        await copyImage(win, pngBlob(this.canvas));
         message = '图片已复制';
       } else {
-        const title = '研习知识卡-' + templates[this.layout].name + (this.format === 'portrait' ? '-竖版' : '');
-        message = await saveImage(win, png, title + '.png');
+        message = await saveImage(win, this.shareFile || pngBlob(this.canvas), this.filename(), this.ui.plugin);
       }
       if (!this.closed) this.status.textContent = message || this.summary();
     } catch (error) {
       if (!this.closed) this.status.textContent = error.message;
     } finally {
       this.exporting = false;
-      if (!this.closed) this.copy.disabled = this.save.disabled = this.previewError;
+      if (!this.closed) this.updateActions();
     }
   }
   onClose() {
     this.closed = true;
+    this.preparing = this.shareFile = null;
+    if (isMobile) for (const canvas of this.contentEl.querySelectorAll('canvas')) canvas.width = 0;
     this.contentEl.empty();
     this.done();
   }

@@ -19,8 +19,12 @@ const templates = {
     accent: '#79583a', muted: '#695b48', quote: '#ece5d8', rule: '#cfc2ad' }
 };
 
-const words = new Intl.Segmenter('zh-CN', { granularity: 'word' });
-const characters = new Intl.Segmenter('zh-CN', { granularity: 'grapheme' });
+// The preview module loads with the review desk, even on WebViews without ICU segmentation.
+const segmenter = granularity => typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter('zh-CN', { granularity })
+  : { segment: text => Array.from(text, segment => ({ segment })) };
+const words = segmenter('word');
+const characters = segmenter('grapheme');
 const noLineEnd = /[\p{Ps}\p{Pi}《〈「『【〔]$/u;
 const noLineStart = /^[\p{Pe}\p{Pf}、，。；：？！）》〉」』】〕…,.!?:;%‰]/u;
 const suffix = /^[性者化率中]$/u;
@@ -50,7 +54,8 @@ function fittingUnits(ctx, text, limit) {
   const segments = phrases.flatMap((part, index) => index % 2 ? [{ segment: part }] : [...words.segment(part)]);
   return unitsOf(segments).flatMap(unit => {
     if (fits(unit)) return [unit];
-    const parts = unit.split(/(?<=[_.\/?&=#-])(?=[A-Za-z0-9])/u);
+    // Split after URL separators without a lookbehind (older WebKit).
+    const parts = unit.match(/.*?[_.\/?&=#-](?=[A-Za-z0-9])|.+$/gu) || [unit];
     return parts.flatMap(part => fits(part) ? [part] : unitsOf(characters.segment(part)).flatMap(piece => fits(piece)
       ? [piece] : Array.from(characters.segment(piece), ({ segment }) => segment)));
   });
@@ -221,7 +226,8 @@ function layoutShareCard(ctx, content, footer, kind, showBasis, format = 'fit') 
 
 function rectangle(ctx, x, y, w, h, radius, fill, stroke) {
   ctx.beginPath();
-  ctx.roundRect(x, y, w, h, radius);
+  if (ctx.roundRect) ctx.roundRect(x, y, w, h, radius);
+  else ctx.rect(x, y, w, h);
   if (fill) { ctx.fillStyle = fill; ctx.fill(); }
   if (stroke) { ctx.strokeStyle = stroke; ctx.stroke(); }
 }
@@ -352,13 +358,16 @@ const backgrounds = {
   }
 };
 
-function renderShareCard(canvas, content, footer, kind, showBasis, format = 'fit', thumbnail = false) {
+function renderShareCard(canvas, content, footer, kind, showBasis, format = 'fit', { thumbnail, mobile } = {}) {
   const ctx = canvas.getContext('2d');
+  if (!ctx) throw Error('无法创建预览，请关闭其他图片后重试。');
   const style = templates[kind];
   const layout = layoutShareCard(ctx, content, footer, kind, showBasis, format);
   const { height, areas, blocks } = layout;
   if (height > 16000) throw Error('文字超过单张 PNG 的可用长度。');
-  const scale = thumbnail ? 0.25 : width * height <= 4_500_000 ? 2 : 1;
+  // Bound WebKit's backing store while keeping ordinary portrait cards at 2×.
+  const scale = thumbnail ? 0.25 : mobile ? Math.min(2, Math.sqrt(4_000_000 / (width * height)))
+    : width * height <= 4_500_000 ? 2 : 1;
   canvas.width = Math.ceil(width * scale);
   canvas.height = Math.ceil(height * scale);
   ctx.scale(scale, scale);
@@ -392,7 +401,7 @@ function renderShareCard(canvas, content, footer, kind, showBasis, format = 'fit
 
 function paintTemplateThumbnail(canvas, kind, format) {
   renderShareCard(canvas, { question: '结论能推广到哪里？', answer: '先核对样本与情境，再找可以推广的证据。' },
-    { source: '研究方法讲义', locator: 'PDF 第 12 页' }, kind, false, format, true);
+    { source: '研究方法讲义', locator: 'PDF 第 12 页' }, kind, false, format, { thumbnail: true });
 }
 
 module.exports = { templates, cardFormats, wrapCardText, layoutShareCard, renderShareCard, paintTemplateThumbnail };

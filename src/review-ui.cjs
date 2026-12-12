@@ -1,22 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
 const { Modal, Notice, MarkdownView, TFile, SuggestModal } = require('obsidian');
-const { randomUUID } = require('crypto');
-const { rename } = require('fs/promises');
+const { isMobile, randomUUID } = require('./runtime.cjs');
+const { ReviewStorage } = require('./review-storage.cjs');
 const { ReviewEngine, parseCards, distinctCards, cardBlock } = require('./review-engine.cjs');
 const { validResearch, uuid, sourceLabels, recallFrame, sourcesInNote, sourceMaterial, markdownLines } = require('./research-record.cjs');
 const { SourceCatalog, clipboardSource, openClipboardEvidence, openWander, vaultTarget, sourceKey, displayName } = require('./research-sources.cjs');
 const { LocalReviewAssist } = require('./local-review-assist.cjs');
 const { CloudReviewAssist } = require('./cloud-review-assist.cjs');
 const { render, button, clean, iconLabel } = require('./review-view.cjs');
-const { ResearchSession, createResearch, createFollowUp, openExcerptFollowUp, showResearchCard, noteLimit, authorPool, openSource } = require('./research-ui.cjs');
+const { ResearchSession, createResearch, createFollowUp, openExcerptFollowUp, showResearchCard, noteLimit, authorPool, openSource, openNoteAt } = require('./research-ui.cjs');
 const { ReviewDesk, deskType } = require('./review-desk.cjs');
-const { clozeLine, clozeHint, validCloze, poolSource } = require('./review-pool.cjs');
+const { clozeLine, clozeHints, validCloze, poolSource } = require('./review-pool.cjs');
 const { createClozeFromNote } = require('./review-pool-view.cjs');
 const { NoteReviewGroups } = require('./review-note-groups.cjs');
-const { interval, presentRecall, recallEdit } = require('./review-recall.cjs');
-const { recallAuthorFields } = require('./review-assist-view.cjs');
+const { interval, presentRecall, recallEdit, clearReviewInput } = require('./review-recall.cjs');
+const { clearReviewFeedback } = require('./review-feedback.cjs');
+const { recallAuthorFields, showStudyHint } = require('./review-assist-view.cjs');
 const { ReviewScopePicker } = require('./review-round-view.cjs');
 const { DraftEvidenceWorkflow } = require('./draft-evidence-view.cjs');
+const { captureTextSelection, locateDraftSelection, literalMarkdown } = require('./draft-evidence.cjs');
+const noteArchiveFolder = '研习/笔记摘录';
 const isMarkdown = file => file instanceof TFile && file.extension === 'md';
 class ChooseExcerpt extends SuggestModal {
   constructor(ui, file, values) { super(ui.plugin.app); this.ui = ui; this.file = file; this.values = values; this.setPlaceholder('选择要制作问答卡的摘录'); }
@@ -64,7 +67,7 @@ class CreateCardModal extends Modal {
     const sync = () => { save.disabled = saving || !question.value.trim() || !answer.value.trim(); };
     body.addEventListener('input', sync);
     sync();
-    question.focus();
+    if (!isMobile) question.focus();
   }
   onClose() { this.cancelAssist?.(); }
 }
@@ -82,7 +85,9 @@ class RecallPractice extends Modal {
     catch (error) { this.contentEl.createEl('p', { text: error.message }); }
   }
   async show(indexed) {
+    clearReviewInput(this);
     this.contentEl.empty();
+    if (isMobile) this.contentEl.scrollTop = 0;
     indexed ||= await this.ui.index(true);
     const card = indexed.cards.find(candidate => candidate.version === 1 && candidate.id === this.target);
     const run = async action => {
@@ -100,21 +105,26 @@ class RecallPractice extends Modal {
     }
     if (recallFrame(card.frame)) iconLabel(this.titleEl, 'layers', '框架回忆');
     await presentRecall(this.ui, this.contentEl, card, {
+      modal: this,
       run,
       advance: rated => {
         if (!rated) return this.close();
+        clearReviewInput(this);
         this.contentEl.empty();
         this.contentEl.createEl('p', { text: '已保存作答，下一次复习已排好。' });
         button(this.contentEl, '完成', () => this.close(), true).focus();
       },
       lookup: async () => {
-        if (card.poolId) { await this.ui.openPool(card.poolId); this.close(); }
+        const entry = this.ui.engine.data.pool?.[card.poolId];
+        if (entry?.note) { await this.ui.openNoteExcerpt(entry); this.close(); }
+        else if (card.poolId) { await this.ui.openPool(card.poolId); this.close(); }
         else await this.app.workspace.openLinkText(card.file, '', false);
       },
+      setCancel: cancel => { this.cancelAssist = cancel; },
       end: () => this.close()
     });
   }
-  onClose() { this.ui.refreshDesk(); }
+  onClose() { clearReviewInput(this); clearReviewFeedback(this); this.cancelAssist?.(); this.ui.refreshDesk(); }
 }
 class ReviewUI {
   constructor(plugin) {
@@ -130,8 +140,65 @@ class ReviewUI {
   openFacts(target) { new RecallPractice(this, target).open(); }
   authorPool(entry, batch) { return authorPool(this, entry, batch); }
   openArchivedSource(entry) {
+    if (entry.note) return this.openNoteExcerpt(entry);
     const source = poolSource(entry);
     return openSource(this, { ...source, path: source.file.path }, { archived: true });
+  }
+  captureNoteExcerpt(editor, file) {
+    const picked = captureTextSelection(editor, 48_000);
+    if (!picked) throw Error('请选中要摘录的文字。一次最多 48,000 字。');
+    const { claim: text, ...anchor } = picked;
+    const noteText = editor.getValue();
+    const operation = (this.noteCaptureTail || Promise.resolve()).then(async () => {
+      const { app } = this.plugin, { vault } = app;
+      const old = this.engine.pool.find(row => row.note?.path === file.path && row.text === text
+        && locateDraftSelection(noteText, { ...row.note.anchor, claim: row.text })?.start === anchor.start);
+      if (old) return old.id;
+      if (file.path.length > 500) throw Error('原笔记路径太长，暂时无法关联。');
+      for (const folder of ['研习', noteArchiveFolder]) {
+        if (await vault.adapter.exists(folder)) continue;
+        try { await vault.createFolder(folder); }
+        catch (error) { if (!(await vault.adapter.exists(folder))) throw error; }
+      }
+      const id = randomUUID();
+      const title = displayName(file);
+      const name = title.replace(/[\\/:*?"<>|\[\]#^%\r\n]/g, '').trim().slice(0, 45) || '笔记';
+      const archivePath = noteArchiveFolder + '/' + name + ' · 摘录 ' + id.slice(0, 8) + '.md';
+      const link = app.fileManager.generateMarkdownLink(file, archivePath, undefined, '打开原笔记');
+      const target = encodeURIComponent(await vaultTarget(vault)).replace(/[()]/g, char => char === '(' ? '%28' : '%29');
+      const quote = literalMarkdown(text).replace(/\r\n?/g, '\n').split('\n').map(line => '> ' + line).join('\n');
+      const body = `${link} · [在加工池中打开](obsidian://pfr-pool?vault=${target}&id=${id})\n\n${quote}\n`;
+      const archive = await vault.create(archivePath, body);
+      try {
+        const row = { id, kind: 'obsidian', text, title: displayName(file), locator: '', citekey: '', comment: '', image: false,
+          receivedAt: new Date().toISOString(), note: { path: file.path, archivePath: archive.path, anchor } };
+        const { rejected } = await this.engine.importPool([row]);
+        if (rejected[id]) throw Error(rejected[id]);
+      } catch (error) {
+        if (!error.uncertain && await vault.read(archive).catch(() => '') === body) await vault.delete(archive).catch(() => {});
+        throw error;
+      }
+      return id;
+    });
+    this.noteCaptureTail = operation.catch(() => {});
+    return operation.then(id => { this.refreshDesk(); new Notice('已入加工池，原笔记已关联。'); return id; });
+  }
+  noteExcerptFile(entry) {
+    const { vault, metadataCache } = this.plugin.app;
+    const stored = vault.getAbstractFileByPath(entry.note.path);
+    if (isMarkdown(stored)) return stored;
+    const link = entry.note && vault.getAbstractFileByPath(entry.note.archivePath);
+    const cached = link && metadataCache?.getFileCache?.(link)?.links;
+    // The native link can resolve a move done while the plugin was disabled.
+    const destination = cached?.length === 1 && metadataCache.getFirstLinkpathDest(cached[0].link, link.path);
+    return isMarkdown(destination) ? destination : null;
+  }
+  async openNoteExcerpt(entry) {
+    entry = this.engine.data.pool?.[entry.id] || entry;
+    if (!entry.note) throw Error('这条摘录已从加工池移除。');
+    const file = this.noteExcerptFile(entry);
+    if (!file) throw Error('找不到原笔记。加工池里仍有摘录。');
+    await openNoteAt(this.plugin, file, text => locateDraftSelection(text, { ...entry.note.anchor, claim: entry.text }), { select: true });
   }
   researchFile() {
     const { workspace, vault } = this.plugin.app;
@@ -216,30 +283,8 @@ class ReviewUI {
     this.researchSession.open();
   }
   async init() {
-    const plugin = this.plugin, { vault } = plugin.app, adapter = vault.adapter;
-    const base = `${vault.configDir}/plugins/${plugin.manifest.id}`;
-    const file = base + '/review-state.json';
-    const readState = async () => await adapter.exists(file) ? adapter.read(file) : null;
-    let savedState = null;
-    this.engine = await new ReviewEngine({
-      read: async () => { savedState = await readState(); return savedState; },
-      write: async text => {
-        const live = await readState();
-        if (live !== savedState) throw Error('复习记录已在别处更改，请重载组件后继续。');
-        if (live != null) await adapter.write(file + '.bak', live);
-        const temp = file + '.tmp';
-        await adapter.write(temp, text);
-        // Obsidian's desktop adapter rename refuses an existing destination.
-        // Replace within the same directory and retain the previous snapshot.
-        if (typeof adapter.getFullPath === 'function') await rename(adapter.getFullPath(temp), adapter.getFullPath(file));
-        else await adapter.rename(temp, file);
-        try {
-          if (await adapter.read(file) !== text) throw Error('复习记录保存后核对失败');
-          savedState = text;
-        }
-        catch (e) { e.uncertain = true; throw e; }
-      }
-    }).init();
+    const plugin = this.plugin, { vault } = plugin.app;
+    this.engine = await new ReviewEngine(new ReviewStorage(vault, plugin.manifest.id)).init();
     if (plugin.registerEvent && vault.on) {
       for (const event of ['modify', 'delete']) {
         plugin.registerEvent(vault.on(event, file => {
@@ -249,7 +294,7 @@ class ReviewUI {
       }
       plugin.registerEvent(vault.on('rename', (file, previous) => {
         this.researchCards.delete(file);
-        this.engine.moveFollowUps(previous, file.path).catch(error => new Notice(error.message));
+        this.engine.moveFollowUps(previous, file.path).then(changed => { if (changed) this.refreshDesk(); }).catch(error => new Notice(error.message));
       }));
     }
     this.noteGroups = new NoteReviewGroups(this);
@@ -258,7 +303,9 @@ class ReviewUI {
     this.draftEvidence.start();
     const { workspace } = plugin.app;
     const report = error => new Notice(error.message);
-    const noteCommand = (id, name, run) => plugin.addCommand({ id, name, checkCallback: checking => {
+    const commandIcons = { 'open-draft-overview': 'list-tree', 'open-note-review-groups': 'layers',
+      'create-recall-card': 'message-circle', 'create-research-review': 'book-open', 'create-research-followup': 'bookmark' };
+    const noteCommand = (id, name, run) => plugin.addCommand({ id, name, icon: commandIcons[id], checkCallback: checking => {
       const view = workspace.getActiveViewOfType(MarkdownView);
       if (!isMarkdown(view?.file) || view.file.stat?.size > noteLimit) return false;
       if (!checking) run(view).catch(report);
@@ -269,6 +316,14 @@ class ReviewUI {
     noteCommand('create-recall-card', '从笔记摘录制作短问答', view => this.create(view));
     noteCommand('create-research-review', '制作科研判断', view => createResearch(this, { file: view.file }));
     noteCommand('create-research-followup', '留个待核问题', view => createFollowUp(this, { file: view.file }));
+    const capture = async (editor, file) => {
+      try { await this.captureNoteExcerpt(editor, file); } catch (error) { report(error); }
+    };
+    plugin.addCommand({ id: 'capture-note-excerpt', icon: 'inbox', name: '摘录到加工池', editorCheckCallback: (checking, editor, view) => {
+      if (!isMarkdown(view?.file) || !editor.getSelection().trim() || view.file.path.startsWith(noteArchiveFolder + '/')) return false;
+      if (!checking) capture(editor, view.file);
+      return true;
+    } });
     const makeCloze = context => {
       try {
         if (!context) {
@@ -279,19 +334,20 @@ class ReviewUI {
       }
       catch (error) { new Notice(error.message); }
     };
-    plugin.addCommand({ id: 'create-cloze-card', name: '制作挖空卡', hotkeys: [{ modifiers: ['Mod', 'Shift'], key: 'K' }], checkCallback: checking => {
+    plugin.addCommand({ id: 'create-cloze-card', icon: 'scissors', name: '制作挖空卡', hotkeys: [{ modifiers: ['Mod', 'Shift'], key: 'K' }], checkCallback: checking => {
       const entry = workspace.getActiveViewOfType(ReviewDesk)?.poolPane?.currentEntry;
       const view = workspace.getActiveViewOfType(MarkdownView);
       if (!(entry?.text && !entry.trashedAt) && !(isMarkdown(view?.file) && view.editor && view.getMode?.() !== 'preview')) return false;
       if (!checking) makeCloze();
       return true;
     } });
+    plugin.addCommand({ id: 'start-review', name: '开始复习', icon: 'play', callback: () => this.startRound() });
     if (plugin.registerView) {
       plugin.registerView(deskType, leaf => new ReviewDesk(leaf, this));
       const openDesk = () => this.openDesk().catch(error => new Notice(error.message));
       const openPool = () => this.openPool().catch(error => new Notice(error.message));
-      plugin.addCommand({ id: 'open-review-desk', name: '打开复习台', callback: openDesk });
-      plugin.addCommand({ id: 'open-review-pool', name: '打开加工池', callback: openPool });
+      plugin.addCommand({ id: 'open-review-desk', name: '打开复习台', icon: 'book-open', callback: openDesk });
+      plugin.addCommand({ id: 'open-review-pool', name: '打开加工池', icon: 'inbox', callback: openPool });
       plugin.addRibbonIcon('book-open', '研习 · 打开复习台', openDesk);
       plugin.addRibbonIcon('inbox', '研习 · 打开加工池', openPool);
       plugin.registerEvent(plugin.app.workspace.on('active-leaf-change', leaf => {
@@ -300,7 +356,9 @@ class ReviewUI {
       }));
     }
     if (plugin.registerEvent) plugin.registerEvent(plugin.app.workspace.on('editor-menu', (menu, editor, view) => {
-      if (!view.file || !editor.getSelection().trim()) return;
+      if (!isMarkdown(view.file) || !editor.getSelection().trim()) return;
+      if (!view.file.path.startsWith(noteArchiveFolder + '/')) menu.addItem(item => item.setTitle('摘录到加工池').setIcon('inbox')
+        .onClick(() => capture(editor, view.file)));
       this.draftEvidence.menuItem(menu, editor, view.file);
       menu.addItem(item => item.setTitle('制作科研判断').setIcon('book-open')
         .onClick(() => createResearch(this, { editor, file: view.file }).catch(error => new Notice(error.message))));
@@ -324,8 +382,8 @@ class ReviewUI {
       const text = await plugin.app.vault.read(file), offset = text.indexOf(`<!-- pfr:${params.id}:start -->`);
       if (view?.editor && offset >= 0) { const pos = view.editor.offsetToPos(offset); view.editor.setCursor(pos); view.editor.scrollIntoView({ from: pos, to: pos }, true); }
     })().catch(e => new Notice(e.message)));
-    plugin.registerObsidianProtocolHandler('pfr-intake', params => this.openIntake(params).catch(error => new Notice(error.message)));
-    plugin.registerObsidianProtocolHandler('pfr-source-return', ({ id }) =>
+    if (!isMobile) plugin.registerObsidianProtocolHandler('pfr-intake', params => this.openIntake(params).catch(error => new Notice(error.message)));
+    if (!isMobile) plugin.registerObsidianProtocolHandler('pfr-source-return', ({ id }) =>
       this.returnFromSource(id).catch(error => new Notice(error.message)));
     plugin.registerObsidianProtocolHandler('pfr-pool', ({ id }) => (async () => {
       if (id && !uuid.test(id)) throw Error('加工池链接里的摘录编号无效。');
@@ -342,9 +400,9 @@ class ReviewUI {
       el.addClass('pfr-card-preview');
       const question = el.createDiv({ cls: 'pfr-question' });
       if (card.kind === 'cloze' && validCloze(card.cloze)) {
+        question.addClass('pfr-cloze-line');
         clozeLine(question, card.cloze);
-        const hint = clozeHint(card.cloze);
-        if (hint) question.createSpan({ cls: 'pfr-context', text: '（' + hint + '）' });
+        showStudyHint(el, clozeHints(card.cloze));
       }
       else await render(plugin, card.question || '未填写问题', question, ctx.sourcePath);
       const answer = el.createDiv(); answer.hidden = true;
@@ -386,8 +444,9 @@ class ReviewUI {
     const files = vault.getMarkdownFiles().filter(file => !(file.stat?.size > noteLimit));
     const cards = [...this.engine.poolCards];
     let unread = 0;
-    for (let start = 0; start < files.length; start += 12) {
-      const group = files.slice(start, start + 12);
+    const batchSize = isMobile ? 3 : 12;
+    for (let start = 0; start < files.length; start += batchSize) {
+      const group = files.slice(start, start + batchSize);
       if (research) {
         const batch = await Promise.allSettled(group.map(file => this.readResearchCards(file)));
         for (const result of batch) {

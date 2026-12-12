@@ -6,9 +6,9 @@ let checks = 0, currentModal, notices = [];
 function check(value, message) { checks++; assert.ok(value, message); }
 class Element {
   constructor(tag = 'div', options = {}) {
-    this.tag = tag; this.text = options.text || ''; this.children = []; this.value = '';
+    this.tag = tag; this.cls = options.cls; this.text = options.text || ''; this.children = []; this.value = '';
     this.hidden = false; this.disabled = false; this.attributes = { ...options.attr };
-    this.dataset = {}; this.ownerDocument = {}; this.scrollTop = 0;
+    this.dataset = {}; this.ownerDocument = { getSelection: () => null }; this.scrollTop = 0;
     this.selectionStart = this.selectionEnd = 0;
   }
   createEl(tag, options) { const e = new Element(tag, options); e.parentElement = this; this.children.push(e); return e; }
@@ -23,8 +23,20 @@ class Element {
   setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
   querySelectorAll(tag) { return this.children.flatMap(e => [...(e.tag === tag ? [e] : []), ...e.querySelectorAll(tag)]); }
   get childNodes() { return this.children; }
+  remove() { this.parentElement.children = this.parentElement.children.filter(child => child !== this); }
 }
-class Modal { constructor(app) { this.app = app; this.contentEl = new Element(); this.titleEl = new Element(); } open() { currentModal = this; this.ready = Promise.resolve(this.onOpen?.()); } close() { this.closed = true; this.onClose?.(); } }
+class Modal {
+  constructor(app) {
+    this.app = app;
+    this.modalEl = new Element();
+    this.contentEl = this.modalEl.createDiv();
+    this.titleEl = new Element();
+    this.shortcuts = [];
+    this.scope = { register: (modifiers, key, run) => this.shortcuts.push({ modifiers, key, run }) };
+  }
+  open() { currentModal = this; this.ready = Promise.resolve(this.onOpen?.()); }
+  close() { this.closed = true; this.onClose?.(); }
+}
 class SuggestModal extends Modal { setPlaceholder() {} }
 class TFile { constructor(file) { this.path = file; this.extension = 'md'; this.stat = { size: 500 }; } }
 class MarkdownView {}
@@ -35,7 +47,7 @@ const modules = new Map();
 function loadUI(name) {
   if (name === 'obsidian') return obsidian;
   if (isBuiltin(name)) return require(name);
-  if (!['./review-ui.cjs', './review-view.cjs', './research-ui.cjs', './research-sources.cjs', './review-assist-view.cjs', './review-desk.cjs', './review-pool-view.cjs', './review-batch.cjs', './review-note-groups.cjs', './review-round-view.cjs', './review-recall.cjs', './review-share-view.cjs', './draft-evidence-view.cjs', './draft-overview-view.cjs', './draft-usage.cjs'].includes(name)) return require(path.resolve(bridgeRoot, name));
+  if (!['./review-ui.cjs', './review-view.cjs', './research-ui.cjs', './research-sources.cjs', './review-assist-view.cjs', './review-desk.cjs', './review-pool-view.cjs', './review-batch.cjs', './review-note-groups.cjs', './review-round-view.cjs', './review-recall.cjs', './review-share-view.cjs', './draft-evidence-view.cjs', './draft-overview-view.cjs', './draft-usage.cjs', './review-feedback.cjs'].includes(name)) return require(path.resolve(bridgeRoot, name));
   if (!modules.has(name)) {
     const context = { module: { exports: {} }, require: loadUI, console, Date, Set, Map, process, AbortController };
     vm.runInNewContext(fs.readFileSync(path.join(bridgeRoot, name), 'utf8'), context);
@@ -45,7 +57,7 @@ function loadUI(name) {
 }
 const { ReviewUI } = loadUI('./review-ui.cjs');
 const { parseCards } = require('../src/review-engine.cjs');
-const files = new Map(), disk = new Map(), commands = new Map(), protocols = new Map();
+const files = new Map(), disk = new Map(), folders = new Set(), commands = new Map(), protocols = new Map();
 let active = new TFile('papers/原文.md'), dirty = null, failRename = false, selection = null, opened = null, positioned = null, markdownOpen = true;
 const editor = {
   getValue: () => files.get(active.path),
@@ -54,16 +66,20 @@ const editor = {
   posToOffset: value => value.offset,
   offsetToPos: offset => ({ offset }),
   setCursor: position => { positioned = position.offset; },
+  setSelection: position => { positioned = position.offset; },
   scrollIntoView() {}
 };
 const excerpt = '11111111-2222-3333-4444-555555555555';
 const original = `# 研究\n\n<!-- pfr:${excerpt}:start -->\n原文与出处 [@source, p. 23]\n<!-- pfr:${excerpt}:end -->`;
 files.set(active.path, original);
-const adapter = { exists: async p => disk.has(p), read: async p => disk.get(p), write: async (p, text) => disk.set(p, text), rename: async (a,b) => { if (failRename) throw Error('disk unavailable'); disk.set(b,disk.get(a)); disk.delete(a); } };
+const adapter = { exists: async p => disk.has(p) || folders.has(p), read: async p => disk.get(p), write: async (p, text) => disk.set(p, text), rename: async (a,b) => { if (failRename) throw Error('disk unavailable'); disk.set(b,disk.get(a)); disk.delete(a); } };
 const plugin = {
   manifest: { id: 'paste-for-research-bridge' }, validPath: p => typeof p === 'string' && !p.includes('..') && p.endsWith('.md'),
   addCommand: c => commands.set(c.id,c), registerObsidianProtocolHandler: (id,cb) => protocols.set(id,cb), registerMarkdownCodeBlockProcessor() {},
-  app: { vault: { configDir: '.obsidian', adapter, getMarkdownFiles: () => [...files.keys()].map(p => new TFile(p)), getAbstractFileByPath: p => files.has(p) ? new TFile(p) : null, read: async f => files.get(f.path), cachedRead: async f => files.get(f.path), process: async (f,fn) => files.set(f.path, fn(files.get(f.path))) },
+  app: { vault: { configDir: '.obsidian', adapter, getMarkdownFiles: () => [...files.keys()].map(p => new TFile(p)), getAbstractFileByPath: p => files.has(p) ? new TFile(p) : null, read: async f => files.get(f.path), cachedRead: async f => files.get(f.path), process: async (f,fn) => files.set(f.path, fn(files.get(f.path))),
+    getName: () => '研究库', createFolder: async p => { folders.add(p); },
+    create: async (p, text) => { assert.ok(!files.has(p)); files.set(p, text); return new TFile(p); }, delete: async f => { files.delete(f.path); } },
+    fileManager: { generateMarkdownLink: file => `[[${file.path}|打开原笔记]]` },
     workspace: { getActiveFile: () => active, getActiveViewOfType: type => type === MarkdownView && markdownOpen
       ? { file: active, ...(selection === null ? { getMode: () => 'preview' } : { editor }) } : null,
       getLeavesOfType: () => dirty ? [{view:{file:active,editor:{getValue:()=>dirty}}}] : [],
@@ -76,6 +92,12 @@ async function runNoteCommand(command) {
   await new Promise(resolve => setImmediate(resolve));
 }
 async function click(modal, text) { const b = modal.contentEl.querySelectorAll('button').find(e => !e.disabled && !e.hidden && e.textContent.startsWith(text)); assert.ok(b, `button ${text}`); await b.click(); }
+async function saveWithShortcut(modal) {
+  const binding = modal.shortcuts.find(shortcut => shortcut.key === 'Enter' && shortcut.modifiers.join('+') === 'Mod');
+  assert.ok(binding, 'the save shortcut is registered on the modal');
+  assert.equal(binding.run({}), false);
+  await new Promise(resolve => setImmediate(resolve));
+}
 (async () => {
   const ui = await new ReviewUI(plugin).init();
   const retired = ['review-fsrs7', 'review-research', 'review-facts', 'resume-recall-cards', 'receive-excerpts'];
@@ -110,10 +132,27 @@ async function click(modal, text) { const b = modal.contentEl.querySelectorAll('
   check(!modal.contentEl.querySelectorAll('button').some(b => b.text.startsWith('想起来了')), 'rating unavailable before revealing answer');
   const share = modal.contentEl.querySelectorAll('button').find(b => b.textContent === '分享这张卡');
   check(share.hidden, 'share is kept off the question side during recall');
-  await click(modal, '先想一想');
+  const myAnswer = modal.contentEl.querySelectorAll('textarea')[0];
+  myAnswer.value = '换一种方式回答。';
+  ui.localAssist.assessAnswer = async (_, context) => {
+    assert.equal(context.answer, myAnswer.value);
+    assert.equal(context.reference, card.answer);
+    return { status: 'aligned', note: '关键意思一致。' };
+  };
+  await click(modal, '对照答案');
+  const scoreGroup = modal.contentEl.querySelectorAll('div').find(element => element.attributes['aria-label'] === '请选择本次回忆情况');
+  check(scoreGroup?.focused && scoreGroup.querySelectorAll('button').every(control => !control.focused),
+    'revealing focuses the neutral rating group without favoring or arming a rating');
   check(!share.hidden, 'share is available right after revealing an existing answer');
-  check(ui.engine.data.logs.length === 0, 'revealing answer is not a review');
+  const feedbackShown = () => modal.modalEl.children.some(element => element.cls === 'pfr-review-feedback');
+  check(ui.engine.data.logs.length === 0 && !feedbackShown(), 'revealing answer gives no rating feedback or review');
+  check(scoreGroup.querySelectorAll('button').every(control => control.attributes['data-key-tone'])
+    && share.attributes['data-key-tone'], 'ratings and utility buttons get colored keycaps');
+  await click(modal, '本地对照');
+  check(myAnswer.readOnly && modal.contentEl.textContent.includes('关键意思一致') && ui.engine.data.logs.length === 0,
+    'a typed answer is locked before comparison, and feedback does not affect scheduling');
   await click(modal, '想起来了');
+  check(feedbackShown() && modal.modalEl.textContent.includes('这次是自己想起来的'), 'the save result is acknowledged inside the review modal');
   check(ui.engine.data.logs.length === 1 && ui.engine.data.cards[card.id].state.reps === 1, 'one explicit grade saves one official result');
   const statePath = '.obsidian/plugins/paste-for-research-bridge/review-state.json';
   check(disk.has(statePath + '.bak') && JSON.parse(disk.get(statePath)).cards[card.id].state.stabilityFast > 0, 'atomic storage and backup preserve FSRS7 fast memory');
@@ -239,7 +278,7 @@ async function click(modal, text) { const b = modal.contentEl.querySelectorAll('
   research.callback(); modal = currentModal; await modal.ready;
   shipped.settings.research.prompt = 'materials';
   const materialPane = modal.contentEl.querySelectorAll('div').find(el => el.attributes['aria-label'] === '判断材料');
-  check(materialPane.hidden && modal.contentEl.textContent.includes('先用自己的话说出判断和理由。'),
+  check(materialPane.hidden && modal.contentEl.querySelectorAll('textarea')[0].attributes.placeholder.includes('用自己的话'),
     'initial unaided recall keeps the evidence collapsed');
   await click(modal, '看材料');
   check(!materialPane.hidden && shipped.reviewUI.engine.data.logs.length === initialReviews, 'revealing material is unscored');
@@ -400,16 +439,43 @@ async function click(modal, text) { const b = modal.contentEl.querySelectorAll('
   }
   const cloze = await startMode('挖空验收', 0);
   const clozeId = cloze.entry.id;
+  const markBinding = cloze.shortcuts.find(binding => binding.key === 'K' && binding.modifiers.join('+') === 'Mod+Shift');
+  check(markBinding, 'cloze registers the shortcut on the modal, independently of its editor body');
+  const markWithShortcut = (start, end, event = {}) => {
+    cloze.entryField.setSelectionRange(start, end);
+    return markBinding.run(event);
+  };
   async function markFirstBlank(author) {
     const input = author.contentEl.querySelectorAll('textarea')[0];
     input.setSelectionRange(0, 2);
     input.select();
     await click(author, '挖空选中文字');
   }
-  await markFirstBlank(cloze);
-  await click(cloze, '保存并下一条');
+  cloze.entryField.focused = false;
+  check(markWithShortcut(0, 2) === false && cloze.entryField.focused && cloze.contentEl.textContent.includes('1 个空'),
+    'the modal shortcut uses the retained selection and returns focus to the paragraph');
+  markWithShortcut(5, 7, { isComposing: true });
+  markWithShortcut(5, 7, { repeat: true });
+  check(cloze.contentEl.textContent.includes('1 个空'), 'composition and a held-down key do not mark a second blank');
+  const fallback = cloze.shortcuts.find(binding => binding.modifiers === null && binding.key === null);
+  assert.ok(fallback);
+  const mac = process.platform === 'darwin';
+  const physicalKey = { code: 'KeyK', key: 'Process', shiftKey: true, metaKey: mac, ctrlKey: !mac };
+  assert.equal(fallback.run({ ...physicalKey, isComposing: true }), undefined);
+  assert.equal(fallback.run({ ...physicalKey, code: 'KeyJ' }), undefined);
+  assert.equal(fallback.run({ ...physicalKey, altKey: true }), undefined);
+  assert.equal(fallback.run({ ...physicalKey, key: 'J' }), undefined);
+  check(cloze.contentEl.textContent.includes('1 个空'), 'the physical fallback leaves active composition and other commands alone');
+  check(fallback.run(physicalKey) === false && cloze.contentEl.textContent.includes('2 个空'),
+    'a second selection can be marked even when the input method omits the logical key');
+  await saveWithShortcut(cloze);
   check(currentModal === cloze && !cloze.closed && cloze.entry.id !== clozeId &&
     cloze.contentEl.textContent.includes('第 2 / 3 条'), 'saving a cloze advances inside the same editor');
+  assert.ok(!cloze.shortcuts.some(binding => binding.key === 'Enter' && binding.modifiers?.includes('Alt')));
+  markWithShortcut(0, 2);
+  check(cloze.shortcuts.filter(binding => binding.key === 'K').length === 1 && cloze.contentEl.textContent.includes('1 个空')
+    && batchUI.engine.poolCards.filter(card => card.poolId === clozeId).length === 2,
+    'the same shortcut follows the new paragraph and the first two blanks were saved');
   const skipped = cloze.entry.id;
   await click(cloze, '跳过这条');
   await markFirstBlank(cloze);
@@ -444,7 +510,7 @@ async function click(modal, text) { const b = modal.contentEl.querySelectorAll('
   batchUI.engine.saveBatchCards = saveBatchCards;
   check(short.entry.id === firstShort && short.contentEl.textContent.includes('模拟保存失败'),
     'failed persistence retains the current excerpt and editor');
-  await click(short, '保存并下一条');
+  await saveWithShortcut(short);
   check(currentModal === short && short.entry.id !== firstShort && short.entryField.value === '',
     'short answers advance without carrying input into the next excerpt');
   setShort('受原文所述前提影响。');
@@ -456,19 +522,22 @@ async function click(modal, text) { const b = modal.contentEl.querySelectorAll('
   await currentModal.ready;
   check(currentModal.contentEl.querySelectorAll('details').some(details => !details.open &&
     details.textContent.includes('从适用范围回想')), 'a short answer cue is available behind a closed disclosure');
-  await click(currentModal, '自己回想一遍');
+  await click(currentModal, '对照答案');
   check(currentModal.titleEl.textContent === '框架回忆' && currentModal.contentEl.textContent.includes('换个题目试用'),
     'a framework card offers an optional transfer after recall');
 
   const judgment = await startMode('判断验收', 2);
   const firstJudgment = judgment.pool.id;
+  await saveWithShortcut(judgment);
+  check(judgment.pool.id === firstJudgment && judgment.contentEl.textContent.includes('先写一句你想判断的话。'),
+    'the judgment save shortcut shows validation without changing the current excerpt');
   const fillJudgment = () => {
     judgment.claim.value = '这个结论适用于所有场合。';
     judgment.reason.value = '研究只覆盖其中一类。';
     judgment.hint.value = '比较材料里的适用对象';
   };
   fillJudgment();
-  await click(judgment, '保存并下一条');
+  await saveWithShortcut(judgment);
   check(currentModal === judgment && judgment.pool.id !== firstJudgment && judgment.claim.value === ''
     && judgment.materials[0].input.value === judgment.pool.text, 'judgment batch preloads the next excerpt in the same modal');
   fillJudgment();
@@ -476,6 +545,68 @@ async function click(modal, text) { const b = modal.contentEl.querySelectorAll('
   const savedJudgment = batchUI.engine.poolCards.find(card => card.poolId === firstJudgment);
   check(savedJudgment.hint === '比较材料里的适用对象' && savedJudgment.materials[0].source.id === firstJudgment,
     'judgment hints and original source identity persist together');
+
+  const clip = '公地管理可以采用社区规则。\n\n开放进入往往缺少明确的使用边界。';
+  active = new TFile('研究笔记/制度.md');
+  const untouched = clip + '\n\n第三段。';
+  files.set(active.path, untouched);
+  selection = clip;
+  const capture = commands.get('capture-note-excerpt');
+  check(capture.editorCheckCallback(true, editor, { file: active }), 'the capture command is offered for a note selection');
+  capture.editorCheckCallback(false, editor, { file: active });
+  const noteId = await batchUI.noteCaptureTail;
+  const captured = batchUI.engine.data.pool[noteId];
+  check(captured.text === clip && files.get(active.path) === untouched
+    && files.get(captured.note.archivePath).includes('[[研究笔记/制度.md|打开原笔记]]'),
+    'capture preserves both paragraphs and writes a native backlink without editing the source note');
+  check(await batchUI.captureNoteExcerpt(editor, active) === noteId, 'sending the same selection repeatedly reuses the existing excerpt');
+  pane.currentEntry = captured;
+  assert.ok(pane.openCloze());
+  const multiAuthor = currentModal;
+  assert.equal(multiAuthor.entryField.value, clip);
+  const clozeKey = multiAuthor.shortcuts.find(binding => binding.key === 'K');
+  const markWord = word => {
+    const offset = clip.indexOf(word);
+    assert.ok(offset >= 0);
+    multiAuthor.entryField.setSelectionRange(offset, offset + word.length);
+    clozeKey.run({});
+  };
+  markWord('社区规则');
+  batchUI.localAssist.suggestHint = async (_, context) => {
+    assert.equal(context.question, clip.replace('社区规则', '〔…〕'));
+    assert.equal(context.answer, '社区规则');
+    return { hint: '想想谁来约定公用空间怎么用。' };
+  };
+  await click(multiAuthor, '本地拟提示');
+  await click(multiAuthor, '采用这句');
+  markWord('使用边界');
+  check(multiAuthor.contentEl.textContent.includes('2 个空') && multiAuthor.contentEl.querySelectorAll('input')[0].value === '',
+    'a second paragraph can be marked and its hint field stays independent');
+  await click(multiAuthor, '一起回忆');
+  await click(multiAuthor, '保存练习');
+  const clozeNote = batchUI.engine.poolCards.find(value => value.poolId === noteId);
+  check(clozeNote.cloze.text === clip && clozeNote.cloze.blanks[0].hint.includes('公用空间')
+    && clozeNote.cloze.blanks[1].hint === '', 'a multi-paragraph cloze and per-blank cue survive save');
+  const oldPath = active.path;
+  active.path = '文献札记/已移动制度.md';
+  files.set(active.path, '前言。\n\n' + untouched);
+  files.delete(oldPath);
+  await batchUI.engine.moveFollowUps(oldPath, active.path);
+  check((await batchUI.noteGroups.groups(active)).some(group => group.pool?.id === noteId),
+    'the source note retains its review group after a move');
+  await batchUI.openArchivedSource(captured);
+  check(opened === active.path && positioned === '前言。\n\n'.length, 'the moved note opens at the selected excerpt');
+  batchUI.openFacts(clozeNote.id); modal = currentModal; await modal.ready;
+  const clue = modal.contentEl.querySelectorAll('details').find(details => details.textContent.includes('公用空间'));
+  check(clue && !clue.open && !modal.contentEl.querySelectorAll('button').some(control => control.textContent.includes('提示后答对')),
+    'a cloze cue stays closed until asked for and cannot be scored before reveal');
+  clue.open = true;
+  clue.toggle();
+  await click(modal, '先想一想');
+  await click(modal, '提示后答对');
+  const assisted = batchUI.engine.data.logs.at(-1);
+  check(assisted.cardID === clozeNote.id && assisted.review.rating === 1 && assisted.recall.outcome === 'assisted' && assisted.recall.hintSeen,
+    'correct after a cue is recorded distinctly and schedules an official Again');
 
   const cachedNote = new TFile('cached.md'), unavailable = new TFile('unavailable.md');
   cachedNote.stat.mtime = unavailable.stat.mtime = 1;

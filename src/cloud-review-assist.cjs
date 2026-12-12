@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-const { request } = require('https');
-const { Buffer } = require('buffer');
+const { isMobile } = require('./runtime.cjs');
 const { ReviewAssist, localAssistOptions } = require('./local-review-assist.cjs');
 
-const assistModes = { off: '关闭', local: '本机 Ollama', cloud: '云端 API' };
+const assistModes = { off: '关闭', ...(!isMobile && { local: '本机 Ollama' }), cloud: '云端 API' };
 const cloudProviders = {
   openai: { name: 'OpenAI', protocol: 'openai', endpoint: 'https://api.openai.com/v1' },
   claude: { name: 'Claude', protocol: 'claude', endpoint: 'https://api.anthropic.com/v1' },
@@ -86,6 +85,7 @@ function cloudReady(options) {
 }
 
 function assistMode(settings) {
+  if (isMobile) return settings?.mobileAssistMode === 'cloud' ? 'cloud' : 'off';
   return Object.hasOwn(assistModes, settings?.assistMode) ? settings.assistMode
     : localAssistOptions(settings?.localAssist).enabled ? 'local' : 'off';
 }
@@ -116,7 +116,72 @@ function cloudError(status) {
   return '云端请求暂时失败（HTTP ' + status + '）。';
 }
 
-function cloudJSON(endpoint, { headers: auth, body, signal, timeout = 15000, limit = 1_000_000 }) {
+async function mobileReply(url, options, standard, signal, limit) {
+  // The host does not expose redirect controls. Only use its network layer for
+  // exact preset endpoints. Never retry a credentialed request via another path.
+  let response;
+  try {
+    response = standard
+      ? await require('obsidian').requestUrl({ url, ...options, throw: false })
+      : await fetch(url, { ...options, signal, redirect: 'error',
+        credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer' });
+  } catch (_) {
+    throw Error(standard ? '暂时连不上指定的云端 API。' : '自定义 API 连接失败。请确认地址无需重定向，且允许移动端跨域访问。');
+  }
+  if (signal.aborted) return;
+  if (response.status < 200 || response.status >= 300) throw Error(cloudError(response.status));
+  if (standard) {
+    if (response.arrayBuffer.byteLength > limit) throw Error('云端返回内容过长。');
+    return response.text;
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw Error('云端未返回可用的 JSON 数据。');
+  const decoder = new TextDecoder();
+  let size = 0, text = '';
+  while (true) {
+    const { value, done } = await reader.read().catch(() => { throw Error('云端连接中断。'); });
+    if (done) return text + decoder.decode();
+    size += value.byteLength;
+    if (size > limit) throw Error('云端返回内容过长。');
+    text += decoder.decode(value, { stream: true });
+  }
+}
+
+async function mobileJSON(url, { auth, body, signal, timeout, limit, standard }) {
+  if (signal?.aborted) throw Error('已停止云端请求。');
+  const headers = { ...auth, Accept: 'application/json' };
+  const options = { headers, method: body ? 'POST' : 'GET' };
+  if (body) {
+    headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(body);
+  }
+  const controller = new AbortController();
+  // requestUrl cannot be cancelled in flight. Stop waiting immediately and
+  // discard any late response without parsing or displaying its contents.
+  let cancel;
+  const stopped = new Promise((_, reject) => {
+    cancel = () => {
+      reject(Error(signal?.aborted ? '已停止云端请求。' : '云端等得有点久，可以稍后再试。'));
+      controller.abort();
+    };
+  });
+  const deadline = setTimeout(cancel, timeout);
+  signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    const text = await Promise.race([stopped, mobileReply(url, options, standard, controller.signal, limit)]);
+    try { return JSON.parse(text); }
+    catch (_) { throw Error('云端未返回可用的 JSON 数据。'); }
+  } finally {
+    clearTimeout(deadline);
+    signal?.removeEventListener('abort', cancel);
+    controller.abort();
+  }
+}
+
+function cloudJSON(endpoint, { headers: auth, body, signal, timeout = 15000, limit = 1_000_000, standard }) {
+  if (isMobile) return mobileJSON(endpoint, { auth, body, signal, timeout, limit, standard });
+  const { request } = require('https');
+  const { Buffer } = require('buffer');
   return new Promise((resolve, reject) => {
     const bytes = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
     const headers = { ...auth, Accept: 'application/json' };
@@ -218,20 +283,22 @@ class CloudReviewAssist extends ReviewAssist {
     const options = cloudAssistOptions(settings);
     if (!options.endpoint) throw Error('请填写服务商的 HTTPS API 地址。');
     if (requireModel && !options.model) throw Error('请在研习设置选好云端模型。');
-    const value = options.secret && this.readSecret(options.secret);
+    let value;
+    try { value = options.secret && this.readSecret(options.secret); }
+    catch (_) { throw Error('请在这台设备的 Obsidian 密钥链中确认 API 密钥。'); }
     const key = typeof value === 'string' ? value.trim() : '';
     if (!key || key.length > 2400 || /[^\x21-\x7e]/.test(key)) throw Error('请从 Obsidian 密钥链选择有效的 API 密钥。');
-    return { options, headers: authHeaders(options, key) };
+    return { options, headers: authHeaders(options, key), standard: options.endpoint === cloudProviders[options.provider].endpoint };
   }
 
   async models(settings, signal) {
-    const { options: { endpoint, protocol }, headers } = this.credentials(settings, false);
+    const { options: { endpoint, protocol }, headers, standard } = this.credentials(settings, false);
     const gemini = protocol === 'gemini';
     const models = new Set();
     const seen = new Set();
     let query = '';
     for (let page = 0; page < 5 && !signal?.aborted; page++) {
-      const reply = await this.send(endpoint + '/models' + query, { headers, signal });
+      const reply = await this.send(endpoint + '/models' + query, { headers, signal, standard });
       const items = gemini ? reply?.models : reply?.data;
       if (!Array.isArray(items)) throw Error('服务未提供可用的模型列表，可以填写模型 ID。');
       for (const item of items) {
@@ -258,13 +325,13 @@ class CloudReviewAssist extends ReviewAssist {
   }
 
   async jsonChat(settings, { input, instructions, tokens, format, timeout = 60000 }, signal) {
-    const { options, headers } = this.credentials(settings);
+    const { options, headers, standard } = this.credentials(settings);
     if (this.busy) throw Error('云端模型正在处理另一项请求。');
     this.busy = true;
     try {
       const system = format ? instructions + '\n只返回符合此 JSON Schema 的对象。\n' + JSON.stringify(format) : instructions;
       const { url, body } = chatRequest(options, system, input, tokens);
-      const response = await this.send(url, { headers, signal, timeout, limit: 160_000, body });
+      const response = await this.send(url, { headers, signal, timeout, limit: 160_000, body, standard });
       return { reply: chatReply(options.protocol, response), model: options.model };
     } finally { this.busy = false; }
   }

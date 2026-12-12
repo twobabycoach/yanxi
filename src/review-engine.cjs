@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 // Scheduling delegates to unmodified official ts-fsrs 6.0.1 / FSRS-7.
 const { DefaultScheduler, FSRSVersion, Rating } = require('./vendor/node_modules/ts-fsrs/dist/index.umd.js');
-const { createHash, randomUUID } = require('crypto');
+const { sha256, randomUUID } = require('./runtime.cjs');
 const { uuid, validSource, validResearch, researchHash, validFollowUp, recallFrame, studyHint } = require('./research-record.cjs');
 const { poolPath, validCloze, clipboardFingerprint } = require('./review-pool.cjs');
 const MODEL = 'FSRS-7';
 const LIBRARY_VERSION = FSRSVersion.replace(/^v/, '');
+const recallGrades = Object.freeze({ missed: Rating.Again, partial: Rating.Again, wrong: Rating.Again, assisted: Rating.Again,
+  effortful: Rating.Hard, recalled: Rating.Good, fluent: Rating.Easy });
 const hash = card => card.version === 2 ? researchHash(card)
-  : createHash('sha256').update(JSON.stringify([card.question, card.answer])).digest('hex');
+  : sha256(JSON.stringify([card.question, card.answer]));
 const clone = value => JSON.parse(JSON.stringify(value));
 const validRecall = value => value?.version === 1 && uuid.test(value.id) && typeof value.question === 'string' && value.question.trim()
   && typeof value.answer === 'string' && value.answer.trim() && value.question.length + value.answer.length <= 100000
@@ -80,6 +82,33 @@ class ReviewEngine {
     if (!('stabilityFast' in probe)) throw Error('未加载到 FSRS7，复习已停止。');
     return this;
   }
+  refreshFromDisk() {
+    // Serialize foreground sync with pending ratings. A malformed or missing
+    // replacement must not advance the snapshot used for conflict detection.
+    const task = this.tail.then(async () => {
+      if (this.failed) throw Error(this.failed);
+      const raw = await this.storage.snapshot();
+      if (raw === this.storage.saved) return false;
+      if (raw == null) throw Error('复习记录暂不可用，请等笔记库同步完成。');
+      const current = await new ReviewEngine({ read: async () => raw }).init();
+      // Grade/edit events are append-only, and even discarded excerpts retain
+      // their identity. Never silently switch to a stale or divergent history.
+      const remote = current.data;
+      if (this.data.logs.some((log, i) => log?.id !== remote.logs[i]?.id)
+        || this.data.logs.length > remote.logs.length
+        || Object.entries(this.data.cards).some(([id, card]) =>
+          !remote.cards[id] || remote.cards[id].revision < card.revision)
+        || Object.keys(this.data.pool || {}).some(id => !remote.pool?.[id])
+        || Object.keys(this.data.poolCards || {}).some(id => !remote.poolCards?.[id]))
+        throw Error('同步文件缺少本机记录或作答历史不一致，未切换进度。请等同步完成后重新读取。');
+      this.data = current.data;
+      this.scheduler = current.scheduler;
+      this.storage.saved = raw;
+      return true;
+    });
+    this.tail = task.catch(() => {});
+    return task;
+  }
   mutate(work, didCommit = () => {}) {
     const task = this.tail.then(async () => {
       if (this.failed) throw Error(this.failed);
@@ -114,9 +143,12 @@ class ReviewEngine {
     const saved = this.data.cards[card.id]; if (!saved || saved.hash !== card.hash) throw Error('卡片内容已改变，请先选择如何处理历史');
     return [...this.scheduler.preview({ card: revive(saved.state), now })];
   }
-  async rate(card, grade, expectedRevision, now = new Date(), judgmentCorrect) {
+  async rate(card, grade, expectedRevision, now = new Date(), judgmentCorrect, recall) {
     if (!(now instanceof Date) || !Number.isFinite(now.getTime())) throw Error('回答时间无效');
     if (![Rating.Again, Rating.Hard, Rating.Good, Rating.Easy].includes(grade)) throw Error('无效的回答等级');
+    if (recall && (recallGrades[recall.outcome] !== grade || (recall.outcome === 'assisted' && recall.hintSeen !== true))) {
+      throw Error('本次回忆结果与复习等级不一致。');
+    }
     return this.mutate(next => {
       const saved = next.cards[card.id];
       if (!saved || saved.hash !== card.hash || saved.revision !== expectedRevision || saved.suspended) throw Error('卡片已被修改或已经回答，请刷新后重试。');
@@ -126,7 +158,8 @@ class ReviewEngine {
       saved.state = result.card; saved.revision++;
       const judgment = card.version === 2 ? (typeof judgmentCorrect === 'boolean' ? { judgmentCorrect } : { selfRated: true }) : {};
       next.logs.push({ id: randomUUID(), model: MODEL, libraryVersion: LIBRARY_VERSION, cardID: card.id, cardVersion: card.version, hash: card.hash,
-        review: result.revlog, before, after: result.card, created: now.toISOString(), ...judgment });
+        review: result.revlog, before, after: result.card, created: now.toISOString(), ...judgment,
+        ...(recall && { recall: { outcome: recall.outcome, hintSeen: recall.hintSeen === true } }) });
       return result;
     });
   }
@@ -334,14 +367,21 @@ class ReviewEngine {
     if (from === to) return;
     const moved = path => path === from || path?.startsWith(from + '/') ? to + path.slice(from.length) : path;
     const needsMove = entry => moved(entry.file) !== entry.file || moved(entry.material?.source.path) !== entry.material?.source.path;
+    const movesSource = row => row.note && (moved(row.note.path) !== row.note.path || moved(row.note.archivePath) !== row.note.archivePath);
     await this.tail;
-    if (!this.followUps.some(needsMove)) return;
+    if (!this.followUps.some(needsMove) && !Object.values(this.data.pool || {}).some(movesSource)) return false;
     await this.mutate(next => {
-      for (const entry of Object.values(next.followUps).filter(validFollowUp)) {
+      for (const entry of Object.values(next.followUps || {}).filter(validFollowUp)) {
         entry.file = moved(entry.file);
         if (entry.material) entry.material.source.path = moved(entry.material.source.path);
       }
+      for (const row of Object.values(next.pool || {}).filter(movesSource)) {
+        row.note.path = moved(row.note.path);
+        row.note.archivePath = moved(row.note.archivePath);
+        row.title = row.note.path.split('/').at(-1).replace(/\.md$/i, '');
+      }
     });
+    return true;
   }
   async retention(value) {
     if (!(value >= 0.7 && value <= 0.97)) throw Error('保留率须在 70%—97% 之间');
@@ -350,4 +390,4 @@ class ReviewEngine {
     // Existing due dates are deliberately preserved; policy applies to future answers.
   }
 }
-module.exports = { ReviewEngine, parseCards, distinctCards, cardBlock, Rating, MODEL, hash };
+module.exports = { ReviewEngine, parseCards, distinctCards, cardBlock, Rating, MODEL, hash, recallGrades };

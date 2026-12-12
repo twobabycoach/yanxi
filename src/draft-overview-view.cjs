@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 const { Modal, Notice } = require('obsidian');
+const { isMacDesktop, isMobile } = require('./runtime.cjs');
 const { draftUsages, readDraftEvidence } = require('./draft-evidence.cjs');
 const { draftOverview, draftPriority, pendingPosition, appliedFollowUps, followUpOutstanding } = require('./draft-overview.cjs');
 const { sourceLabels, sourceMaterial } = require('./research-record.cjs');
@@ -10,7 +11,7 @@ const { poolPath, poolSource, webOrigin } = require('./review-pool.cjs');
 const { button, iconLabel, noteText } = require('./review-view.cjs');
 
 async function scheduledRevisits(groups) {
-  if (process.platform !== 'darwin' || !groups.some(group =>
+  if (!isMacDesktop || !groups.some(group =>
     group.used.some(use => use.item) || group.start != null && group.pending.some(entry => entry.material?.source?.item))) return [];
   try {
     const { readFile } = require('fs/promises');
@@ -100,7 +101,9 @@ class DraftOverviewModal extends Modal {
       const message = { all: '这篇稿件还没有已用或待核的证据。', used: '这篇稿件还没有带回的证据。', pending: '这篇稿件没有待核证据。' };
       const empty = this.results.createDiv({ cls: 'pfr-overview-empty' });
       iconLabel(empty.createEl('h3'), 'bookmark', message[this.status]);
-      if (this.status === 'all' && !this.dismissed.length) empty.createEl('p', { text: '选中稿句，右键点「从稿件找回证据」。' });
+      if (this.status === 'all' && !this.dismissed.length) empty.createEl('p', {
+        text: isMobile ? '选中稿句，在命令面板里点「从稿件找回证据」。' : '选中稿句，右键点「从稿件找回证据」。'
+      });
     }
     if (this.status !== 'used' && this.dismissed.length) this.archive();
     this.results.scrollTop = reset ? 0 : previousScroll;
@@ -162,16 +165,23 @@ class DraftOverviewModal extends Modal {
       this.close();
     }, false, 'arrow-up-right');
   }
+  sourceForUse(use, kind) {
+    const source = { kind, id: use.note, ...(use.item ? { item: use.item } : {}) };
+    const pool = !use.archivedPath && this.pool.get(sourceKey(source));
+    source.path = use.archivedPath || (pool ? poolPath : this.file.path);
+    if (pool) source.poolId = pool.id;
+    return source;
+  }
   used(parent, use) {
     const kind = use.item ? 'wanderread' : 'pfr';
     const row = this.row(parent, 'used', kind, use.reference, use.excerpt);
     const actions = row.createDiv({ cls: 'pfr-overview-actions' });
-    if (use.originURL) this.webLink(actions, use.originURL);
+    const source = this.sourceForUse(use, kind);
+    const url = webOrigin(use.originURL || (!isMacDesktop && this.pool.get(sourceKey(source))?.originURL));
+    if (url) this.webLink(actions, url);
+    else if (use.archivedPath || !isMacDesktop)
+      this.sourceButton(actions, () => openSource(this.ui, source, { archived: Boolean(use.archivedPath) }));
     else if (use.item) this.sourceButton(actions, () => openWander({ kind, item: use.item, id: use.note }));
-    else if (use.archivedPath) button(actions, '打开出处', () => {
-      this.close();
-      return openSource(this.ui, { kind, id: use.note, path: use.archivedPath }, { archived: true });
-    }, false, 'arrow-up-right');
     else this.sourceButton(actions, () => openClipboardExcerpt(use.note, this.ui.plugin.app.vault));
     const withdraw = button(actions, '撤下待核', () => this.withdraw(withdraw, use, kind), false, 'undo-2');
   }
@@ -179,10 +189,7 @@ class DraftOverviewModal extends Modal {
     if (this.withdrawing) return;
     this.withdrawing = control.disabled = true;
     try {
-      const source = { kind, id: use.note, ...(use.item ? { item: use.item } : {}) };
-      const pool = !use.archivedPath && this.pool.get(sourceKey(source));
-      source.path = use.archivedPath || (pool ? poolPath : this.file.path);
-      if (pool) source.poolId = pool.id;
+      const source = this.sourceForUse(use, kind);
       const done = await this.ui.draftEvidence.withdrawFromDraft(this.file, this.leaf, use, source, this.text, () => !this.closed);
       if (!done) return;
       new Notice('引文已撤下，回到待核。');
@@ -217,7 +224,7 @@ class DraftOverviewModal extends Modal {
           carry.hidden = false;
         });
       }
-    } else if (source && anchored && process.platform === 'darwin' && (source.kind === 'wanderread' || clipboardSource(original))) {
+    } else if (source && anchored && isMacDesktop && (source.kind === 'wanderread' || clipboardSource(original))) {
       const open = button(actions, '打开出处', async () => {
         open.disabled = true;
         try {
@@ -226,13 +233,13 @@ class DraftOverviewModal extends Modal {
         }
         finally { open.disabled = false; }
       }, false, 'arrow-up-right');
-    } else if (source?.kind === 'wanderread' && process.platform === 'darwin') {
+    } else if (source?.kind === 'wanderread' && isMacDesktop) {
       this.sourceButton(actions, () => openWander(source));
-    } else if (source?.kind === 'pfr' && process.platform === 'darwin' && clipboardSource(original)) {
+    } else if (source?.kind === 'pfr' && isMacDesktop && clipboardSource(original)) {
       this.sourceButton(actions, () => openClipboardExcerpt(source.id, this.ui.plugin.app.vault));
     } else if (source?.kind === 'pfr' && anchored && !clipboardSource(original)) {
       button(actions, '打开出处', () => this.inspectArchive(entry), false, 'arrow-up-right');
-    } else if (source) button(actions, '打开出处', () => { close(); return openSource(this.ui, source); }, false, 'arrow-up-right');
+    } else if (source) this.sourceButton(actions, () => openSource(this.ui, source));
     if (paragraph) this.backToParagraph(actions, text => pendingPosition(text, entry));
     const dismiss = button(actions, '收起', () => this.dismiss(dismiss, entry, true), false, 'archive');
   }
@@ -243,6 +250,11 @@ class DraftOverviewModal extends Modal {
   }
   async inspectArchive(entry) {
     const { entry: original, issue } = await this.ui.sources.resolve(entry.material.source, { archived: true });
+    if (!original && !isMacDesktop && !this.closed && entry.material.source.poolId) {
+      await openSource(this.ui, entry.material.source);
+      this.close();
+      return;
+    }
     if (!original) throw Error(issue);
     if (this.closed) return;
     const text = sourceMaterial(original, original.file).text.replace(/^> ?/gm, '').trim();

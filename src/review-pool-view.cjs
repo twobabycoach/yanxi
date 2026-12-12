@@ -1,19 +1,42 @@
 // SPDX-License-Identifier: MPL-2.0
 const { Modal, Notice, MarkdownView, TFile, setIcon } = require('obsidian');
-const { randomUUID } = require('crypto');
-const { button, clean, iconLabel } = require('./review-view.cjs');
+const { isMacDesktop, isMobile, usesCommandKey: commandKey, randomUUID } = require('./runtime.cjs');
+const { button, clean, iconLabel, registerModalShortcut } = require('./review-view.cjs');
 const { markdownLines, sourceLabels, sourcesInNote, sourceMaterial, studyHint, recallFrame } = require('./research-record.cjs');
 const { clipboardSource } = require('./research-sources.cjs');
 const { parseCards } = require('./review-engine.cjs');
-const { clozeCard, combinedCloze, clozeLine, clozeHint, markCloze, shiftClozes, poolSource, webOrigin, webDocument } = require('./review-pool.cjs');
+const { clozePassageLimit, clozeCard, combinedCloze, clozeLine, clozeHint, markCloze, shiftClozes, poolSource, webOrigin, webDocument } = require('./review-pool.cjs');
 const { studyRows } = require('./review-round.cjs');
-const { recallAuthorFields } = require('./review-assist-view.cjs');
+const { hintField, recallAuthorFields } = require('./review-assist-view.cjs');
 const { PoolBatch } = require('./review-batch.cjs');
 
-const mac = process.platform === 'darwin';
-const markShortcut = mac ? '⇧⌘K' : 'Ctrl+Shift+K';
-const saveShortcut = mac ? '⌘↵' : 'Ctrl+Enter';
-const mod = event => mac ? event.metaKey : event.ctrlKey;
+const markShortcut = commandKey ? '⇧⌘K' : 'Ctrl+Shift+K';
+const saveShortcut = commandKey ? '⌘↵' : 'Ctrl+Enter';
+
+// WebKit can collapse the selection between a finger touching a control and its click.
+// Capture offsets only, and let scrolling cancel the press normally.
+function selectionAtPress(control, read) {
+  control.addEventListener('mousedown', event => event.preventDefault());
+  if (!isMobile) return read;
+  let pending;
+  const clear = () => { pending = undefined; };
+  control.addEventListener('pointerdown', () => { pending = read(); });
+  control.addEventListener('pointercancel', clear);
+  control.addEventListener('click', clear);
+  return () => pending ?? read();
+}
+
+function watchSelection(input, update) {
+  for (const event of ['select', 'selectionchange', 'pointerup', 'keyup']) input.addEventListener(event, update);
+  if (!isMobile) return;
+  // Some WebKit versions send handle-drag changes to the document only.
+  const doc = input.ownerDocument;
+  if (!doc?.addEventListener) return;
+  const stop = () => doc.removeEventListener('selectionchange', update);
+  input.addEventListener('focus', () => doc.addEventListener('selectionchange', update));
+  input.addEventListener('blur', stop);
+  return stop;
+}
 
 function quoteOffsets(selection, container) {
   if (selection && !selection.isCollapsed && container?.contains(selection.anchorNode) && container.contains(selection.focusNode)) {
@@ -26,36 +49,49 @@ function quoteOffsets(selection, container) {
   return null;
 }
 
-function initialExcerpt(text, selection, container) {
-  const offsets = quoteOffsets(selection, container);
+function initialExcerpt(text, offsets) {
+  const normalize = value => value.replace(/\r\n?/g, '\n');
+  const normalized = normalize(text);
+  const sentence = normalized.trim();
   if (offsets) {
     const [start, end] = offsets;
-    for (const match of text.matchAll(/\S[\s\S]*?(?=\n\s*\n|$)/g)) {
-      if (start < match.index || end > match.index + match[0].length) continue;
-      const sentence = match[0].trimEnd();
-      if (sentence.length <= 1600 && sentence !== text.slice(start, end).trim()) {
-        return { sentence, range: [start - match.index, Math.min(end - match.index, sentence.length)] };
-      }
-      break;
+    const raw = text.slice(start, end);
+    const picked = normalize(raw).trim();
+    if (picked && picked !== sentence && sentence.length <= clozePassageLimit && picked.length <= 100 && !picked.includes('\n')) {
+      const first = start + raw.length - raw.trimStart().length;
+      const from = normalize(text.slice(0, first)).length - (normalized.length - normalized.trimStart().length);
+      return { sentence, range: [from, from + picked.length] };
     }
-    const picked = text.slice(start, end).trim();
-    if (picked) return { sentence: picked.slice(0, 1600) };
+    if (picked) return { sentence: picked };
   }
-  return { sentence: (text.trim().split(/\n\s*\n/, 1)[0] || '').slice(0, 1600) };
+  return { sentence };
 }
 
 class ClozeAuthor extends Modal {
   constructor(ui, { entry, file, sentence, range, selections = range ? [range] : [], origin, batch }) {
     super(ui.plugin.app);
     Object.assign(this, { ui, entry, file, sentence, selections, origin, batch, groupId: randomUUID() });
+    registerModalShortcut(this, ['Mod', 'Shift'], 'K', () => this.markSelection?.());
+    // A non-composing IME event may expose the physical key without a usable key name.
+    this.scope.register(null, null, event => {
+      if (this.closed || event.isComposing || event.code !== 'KeyK'
+        || (event.key !== 'Process' && event.key !== 'Unidentified')
+        || !event.shiftKey || event.altKey
+        || (commandKey ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey)) return;
+      if (!event.repeat) this.markSelection?.();
+      return false;
+    });
+    registerModalShortcut(this, ['Mod'], 'Enter', () => this.saveButton?.click());
   }
   onOpen() {
     this.closed = false;
-    if (this.batch && this.entryField) { this.entryField.focus(); return; }
+    if (this.batch && this.entryField) { if (!isMobile) this.entryField.focus(); return; }
     this.build();
   }
-  onClose() { this.closed = true; }
+  onClose() { this.closed = true; this.cancelAssist?.(); this.unwatchSelection?.(); }
   changeBatchEntry(entry) {
+    this.cancelAssist?.();
+    this.unwatchSelection?.();
     Object.assign(this, { entry, ...initialExcerpt(entry.text), selections: [], groupId: randomUUID(), entryField: null });
     this.contentEl.empty();
     if (!this.closed) this.build();
@@ -74,15 +110,17 @@ class ClozeAuthor extends Modal {
       body.createEl('p', { cls: 'pfr-author-context pfr-context', text: [this.entry.title, this.entry.locator].filter(Boolean).join(' · ') });
     }
     const label = body.createEl('label', { cls: 'pfr-field' });
-    label.createSpan({ text: '要记住的段落' });
-    const input = this.entryField = label.createEl('textarea', { attr: { rows: '4', maxlength: '1600' } });
+    label.createSpan({ text: '要记住的原文' });
+    const rows = Math.min(9, Math.max(4, this.sentence.split('\n').length + 1));
+    const input = this.entryField = label.createEl('textarea', { attr: { rows: String(rows) } });
     input.value = this.sentence;
+    const lengthNote = body.createEl('p', { cls: 'pfr-context pfr-cloze-length', text: '原文较长。请删去本次用不到的段落，保留最多 ' + clozePassageLimit + ' 字。' });
     const tools = body.createDiv({ cls: 'pfr-source-actions' });
     let ranges = [], active, together = Boolean(this.batch?.together), lastText = input.value;
     const blank = button(tools, '挖空选中文字', () => mark(), false, 'scissors');
-    blank.setAttribute('aria-keyshortcuts', mac ? 'Meta+Shift+K' : 'Control+Shift+K');
-    blank.addEventListener('mousedown', event => event.preventDefault());
-    tools.createEl('kbd', { text: markShortcut });
+    blank.setAttribute('aria-keyshortcuts', commandKey ? 'Meta+Shift+K' : 'Control+Shift+K');
+    const selection = selectionAtPress(blank, () => [input.selectionStart, input.selectionEnd]);
+    if (!isMobile) tools.createEl('kbd', { text: markShortcut });
     const marked = body.createDiv({ cls: 'pfr-cloze-marks', attr: { 'aria-label': '已标记的空' } });
     const mode = body.createDiv({ cls: 'pfr-cloze-mode', attr: { role: 'group', 'aria-label': '多空的复习方式' } });
     const choose = value => {
@@ -93,17 +131,26 @@ class ClozeAuthor extends Modal {
     };
     const separate = button(mode, '逐个回忆', () => choose(false));
     const combined = button(mode, '一起回忆', () => choose(true));
-    const hintField = body.createEl('details');
-    hintField.createEl('summary', { text: '加个提示' });
-    const hint = hintField.createEl('input', { attr: { type: 'text', maxlength: '100', 'aria-label': '挖空提示', placeholder: '例如：研究方法' } });
+    const cue = hintField(body, this.ui, { label: '这一个空的提示', limit: 100, watch: input,
+      dataLabel: '这个空的答案和前后文', readContext: () => {
+        const range = ranges.find(item => item.id === active);
+        if (!range) return { kind: 'cloze' };
+        const text = input.value;
+        return { kind: 'cloze', blankId: range.id,
+          question: text.slice(Math.max(0, range.start - 210), range.start) + '〔…〕' + text.slice(range.end, range.end + 210),
+          answer: text.slice(range.start, range.end) };
+      }, onApply: updateHint });
+    this.cancelAssist = cue.cancel;
     const preview = body.createEl('blockquote', { cls: 'pfr-cloze-line' });
     const footer = this.batch ? this.contentEl.createDiv({ cls: 'pfr-author-footer' }) : body;
     const status = footer.createEl('p', { cls: 'pfr-inline-status', attr: { role: 'alert' } });
     const actions = footer.createDiv({ cls: 'pfr-research-actions' });
     const commit = async start => {
-      if (this.saving || !ranges.length) return;
+      if (this.saving || !ranges.length || input.value.length > clozePassageLimit) return;
       this.saving = true;
+      cue.cancel?.();
       input.disabled = true;
+      cue.input.disabled = true;
       updateActions();
       let cards;
       try {
@@ -114,7 +161,7 @@ class ClozeAuthor extends Modal {
         else if (this.entry) await this.ui.engine.savePoolCards(this.entry.id, cards);
         else await this.writeNote(cards);
       } catch (error) { status.textContent = error.message; return; }
-      finally { this.saving = false; input.disabled = false; paint(); }
+      finally { this.saving = false; input.disabled = cue.input.disabled = false; paint(); }
       if (this.batch) { this.batch.advance(true); return; }
       if (!this.closed) this.close();
       this.ui.refreshDesk();
@@ -124,9 +171,11 @@ class ClozeAuthor extends Modal {
     const batchControls = this.batch?.controls(actions, () => commit(false));
     const practice = this.batch ? null : button(actions, '保存并试做', () => commit(true));
     const save = batchControls?.save || button(actions, '保存练习', () => commit(false), true);
+    this.saveButton = save;
+    save.setAttribute('aria-keyshortcuts', commandKey ? 'Meta+Enter' : 'Control+Enter');
     save.setAttribute('title', saveShortcut);
     const updateActions = () => {
-      save.disabled = !ranges.length || this.saving;
+      save.disabled = !ranges.length || this.saving || input.value.length > clozePassageLimit;
       if (practice) practice.disabled = save.disabled;
       batchControls?.setBusy(this.saving);
     };
@@ -136,11 +185,14 @@ class ClozeAuthor extends Modal {
       status.textContent = '';
       paint();
     }, false, 'x');
-    const showSelection = () => { blank.disabled = input.selectionStart === input.selectionEnd || this.saving; };
+    const showSelection = () => {
+      const [start, end] = selection();
+      blank.disabled = start === end || this.saving;
+    };
     const paintPreview = () => {
       const range = ranges.find(range => range.id === active);
       preview.empty();
-      hintField.hidden = !range;
+      cue.drawer.hidden = !range;
       if (range) {
         try {
           const card = together && ranges.length > 1 ? combinedCloze(input.value, ranges, this.groupId)
@@ -149,11 +201,12 @@ class ClozeAuthor extends Modal {
           const cue = clozeHint(card.cloze);
           if (cue) preview.createSpan({ cls: 'pfr-context', text: '（' + cue + '）' });
         } catch (error) { status.textContent = error.message; }
-      } else preview.createEl('span', { cls: 'pfr-context', text: '选中词或短语后加一个空。可以在同一段继续选。' });
+      } else preview.createEl('span', { cls: 'pfr-context', text: '选中一个词或短语挖空。可以在上下几段继续选。' });
     };
     const paint = () => {
       const current = ranges.find(range => range.id === active);
-      hint.value = current?.hint || '';
+      cue.cancel?.();
+      cue.setValue(current?.hint || '');
       remove.hidden = !current;
       marked.empty();
       marked.hidden = !ranges.length;
@@ -162,13 +215,14 @@ class ClozeAuthor extends Modal {
         const control = button(marked, String(index + 1) + ' · ' + input.value.slice(range.start, range.end), () => {
           active = range.id;
           input.setSelectionRange(range.start, range.end);
-          input.focus();
+          if (!isMobile) input.focus();
           status.textContent = '';
           paint();
         });
         control.setAttribute('aria-pressed', String(range.id === active));
       }
       mode.hidden = ranges.length < 2;
+      lengthNote.hidden = input.value.length <= clozePassageLimit;
       separate.setAttribute('aria-pressed', String(!together));
       combined.setAttribute('aria-pressed', String(together));
       showSelection();
@@ -178,14 +232,15 @@ class ClozeAuthor extends Modal {
     const mark = () => {
       if (this.saving) return;
       try {
-        const next = markCloze(input.value, ranges, input.selectionStart, input.selectionEnd);
+        const next = markCloze(input.value, ranges, ...selection());
         if (!ranges.includes(next)) ranges = [...ranges, next].sort((a, b) => a.start - b.start);
         active = next.id;
         status.textContent = '';
         paint();
-        input.focus();
+        if (!isMobile) input.focus();
       } catch (error) { status.textContent = error.message; }
     };
+    this.markSelection = mark;
     input.addEventListener('input', () => {
       const revised = shiftClozes(lastText, input.value, ranges);
       status.textContent = revised.length === ranges.length ? '' : '改到的空已移除，可以重新选中。';
@@ -194,21 +249,14 @@ class ClozeAuthor extends Modal {
       lastText = input.value;
       paint();
     });
-    input.addEventListener('select', showSelection);
-    hint.addEventListener('input', () => {
+    this.unwatchSelection = watchSelection(input, showSelection);
+    function updateHint() {
       const current = ranges.find(range => range.id === active);
-      if (current) current.hint = hint.value;
+      if (current) current.hint = cue.input.value;
       paintPreview();
-    });
-    (this.batch ? this.contentEl : body).onkeydown = event => {
-      if (!mod(event) || event.isComposing || event.repeat || event.altKey) return;
-      const markKey = event.shiftKey && event.key.toLowerCase() === 'k';
-      if (!markKey && !(event.key === 'Enter' && !event.shiftKey)) return;
-      event.preventDefault(); event.stopPropagation();
-      if (markKey) mark();
-      else commit(false);
-    };
-    input.focus();
+    }
+    cue.input.addEventListener('input', updateHint);
+    if (!isMobile) input.focus();
     for (const selection of this.selections) {
       input.setSelectionRange(...selection);
       mark();
@@ -245,18 +293,22 @@ function createClozeFromNote(ui, context) {
   const offsets = selection.map(({ anchor, head }) => [editor.posToOffset(anchor), editor.posToOffset(head)].sort((a, b) => a - b))
     .sort((a, b) => a[0] - b[0]);
   const start = offsets[0][0], end = Math.max(...offsets.map(range => range[1]));
-  const paragraph = [...text.matchAll(/\S[\s\S]*?(?=\n\s*\n|$)/g)]
-    .find(match => match.index <= start && match.index + match[0].length >= end);
-  if (offsets.length > 1 && !paragraph) throw Error('请在同一句或同一段里选择多个空。');
-  const sentence = paragraph ? paragraph[0] : text.slice(start, end) || editor.getLine(editor.getCursor().line);
-  if (sentence.length > 1600) {
-    const smaller = offsets.length === 1 && text.slice(start, end).trim();
-    if (!smaller || smaller.length > 1600) throw Error('请先选出不超过 1600 字、带有上下文的一段。');
-    new ClozeAuthor(ui, { file, sentence: smaller }).open();
-    return;
+  const paragraphs = [...text.matchAll(/\S[\s\S]*?(?=\r?\n\s*\r?\n|$)/g)]
+    .filter(match => match.index <= end && match.index + match[0].length >= start);
+  const first = paragraphs[0], last = paragraphs.at(-1);
+  const raw = first && last ? text.slice(first.index, last.index + last[0].length)
+    : text.slice(start, end) || editor.getLine(editor.getCursor().line);
+  let sentence = raw.replace(/\r\n?/g, '\n');
+  let selections = first ? offsets.flatMap(([a, b]) => {
+    const picked = text.slice(a, b).trim();
+    if (a < first.index || !picked || picked === raw.trim() || picked.length > 100 || /[\r\n]/.test(picked)) return [];
+    const normalized = offset => text.slice(first.index, offset).replace(/\r\n?/g, '\n').length;
+    return [[normalized(a), normalized(b)]];
+  }) : [];
+  if (sentence.length > clozePassageLimit && offsets.length === 1 && end > start) {
+    sentence = text.slice(start, end).trim().replace(/\r\n?/g, '\n');
+    selections = [];
   }
-  const selections = paragraph ? offsets.filter(([a, b]) => a < b && text.slice(a, b).trim() !== sentence.trim())
-    .map(([a, b]) => [a - paragraph.index, b - paragraph.index]) : [];
   const source = sourcesInNote(text).find(entry => entry.start <= start && entry.end >= end);
   new ClozeAuthor(ui, { file, sentence, selections, origin: source ? sourceMaterial(source, file).source : undefined }).open();
 }
@@ -265,10 +317,11 @@ class ShortAnswerAuthor extends Modal {
   constructor(ui, entry, batch) {
     super(ui.plugin.app);
     Object.assign(this, { ui, entry, batch, id: randomUUID() });
+    registerModalShortcut(this, ['Mod'], 'Enter', () => this.saveButton?.click());
   }
   onOpen() {
     this.closed = false;
-    if (this.batch && this.entryField) { this.entryField.focus(); return; }
+    if (this.batch && this.entryField) { if (!isMobile) this.entryField.focus(); return; }
     this.build();
   }
   onClose() { this.closed = true; this.cancelAssist?.(); }
@@ -327,6 +380,8 @@ class ShortAnswerAuthor extends Modal {
     const batchControls = this.batch?.controls(actions, () => commit(false));
     const practice = this.batch ? null : button(actions, '保存并试做', () => commit(true));
     const save = batchControls?.save || button(actions, '保存练习', () => commit(false), true);
+    this.saveButton = save;
+    save.setAttribute('aria-keyshortcuts', commandKey ? 'Meta+Enter' : 'Control+Enter');
     save.setAttribute('title', saveShortcut);
     const update = () => {
       save.disabled = Boolean(this.saving) || !question.value.trim() || !answer.value.trim();
@@ -334,17 +389,13 @@ class ShortAnswerAuthor extends Modal {
       batchControls?.setBusy(this.saving);
     };
     body.addEventListener('input', update);
-    this.contentEl.onkeydown = event => {
-      if (event.key !== 'Enter' || !mod(event) || event.isComposing || event.repeat || event.shiftKey || event.altKey) return;
-      event.preventDefault(); event.stopPropagation();
-      commit(false);
-    };
     update();
-    question.focus();
+    if (!isMobile) question.focus();
   }
 }
 
 function openOriginal(entry) {
+  if (!isMacDesktop) throw Error('请在 Mac 上打开原 PDF。');
   const { execFile } = require('child_process');
   return new Promise((resolve, reject) => {
     execFile('/usr/bin/open', [entry.pdfPath], { timeout: 8000 }, error =>
@@ -354,7 +405,7 @@ function openOriginal(entry) {
 
 const stages = { all: '全部', waiting: '待处理', made: '已制卡', later: '稍后看', trash: '废纸篓' };
 const sources = { all: '全部来源', ...sourceLabels };
-const sourceIcons = { wanderread: 'book-open', pfr: 'clipboard', mobile: 'smartphone' };
+const sourceIcons = { wanderread: 'book-open', pfr: 'clipboard', mobile: 'smartphone', obsidian: 'file-text' };
 const cardType = card => card.version === 2 ? '科研判断' : recallFrame(card.frame)?.label || ({ cloze: '挖空', 'short-qa': '短问答' }[card.kind] || '问答');
 const stageOf = row => row.entry.trashedAt ? 'trash' : row.entry.parked ? 'later' : row.cards.length ? 'made' : 'waiting';
 const matches = (filter, value) => filter === 'all' || filter === value;
@@ -398,7 +449,7 @@ class PoolPane {
     this.checked = new Set();
     this.checkboxes = new Map();
     this.visible = [];
-    this.narrowList = false;
+    this.narrowList = isMobile;
     this.root = parent.createDiv({ cls: 'pfr-desk-body pfr-pool-body' });
     const top = this.root.createEl('header', { cls: 'pfr-desk-header pfr-pool-header' });
     iconLabel(top.createEl('h1', { cls: 'pfr-pool-title' }), 'inbox', '加工池');
@@ -426,6 +477,9 @@ class PoolPane {
     };
     this.search.addEventListener('input', event => { if (!event.isComposing) searchChange(); });
     this.search.addEventListener('compositionend', searchChange);
+    if (isMobile) this.search.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && !event.isComposing) this.search.blur();
+    });
     this.listToggle = button(tools, '摘录列表', () => this.showList(!this.narrowList, true), false, 'panel-left');
     this.listToggle.addClass('pfr-pool-list-toggle');
     this.listToggle.setAttribute('aria-expanded', 'false');
@@ -464,9 +518,16 @@ class PoolPane {
     if (listVisible) this.savedListScroll = this.list.scrollTop;
     this.layout.dataset.view = shown ? 'list' : 'excerpt';
     this.listToggle.setAttribute('aria-expanded', String(shown));
+    if (isMobile) {
+      this.listToggle.disabled = Boolean(this.selecting) || !this.visible.length;
+      iconLabel(this.listToggle, shown ? 'book-open' : 'list', shown ? '看摘录' : '摘录列表');
+    }
     if (!listVisible && this.list.getClientRects().length) this.list.scrollTop = this.savedListScroll || 0;
     if (focus && this.listToggle.getClientRects().length) {
-      if (shown) (this.list.querySelector('button[aria-pressed="true"]') || this.search).focus();
+      if (isMobile) {
+        this.search.blur();
+        this.layout.scrollIntoView({ block: 'nearest' });
+      } else if (shown) (this.list.querySelector('button[aria-pressed="true"]') || this.search).focus();
       else this.detail.focus({ preventScroll: true });
     }
   }
@@ -541,7 +602,7 @@ class PoolPane {
     this.checked.clear();
     this.choosingBatch = false;
     this.refresh();
-    if (this.batchToggle.disabled) this.search.focus();
+    if (this.batchToggle.disabled && !isMobile) this.search.focus();
     else this.batchToggle.focus();
   }
   startBatch(mode) {
@@ -632,16 +693,16 @@ class PoolPane {
     };
     modal.open();
   }
-  openCloze() {
+  quoteSelection() {
+    return quoteOffsets(this.quote?.ownerDocument.getSelection(), this.quote);
+  }
+  openCloze(offsets = this.quoteSelection()) {
     const entry = this.currentEntry;
     if (!entry?.text || entry.trashedAt) return false;
-    const selection = this.quote?.ownerDocument.getSelection();
-    new ClozeAuthor(this.ui, { entry, ...initialExcerpt(entry.text, selection, this.quote) }).open();
+    new ClozeAuthor(this.ui, { entry, ...initialExcerpt(entry.text, offsets) }).open();
     return true;
   }
-  narrowExcerpt(entry) {
-    const selection = this.quote?.ownerDocument.getSelection();
-    const offsets = quoteOffsets(selection, this.quote);
+  narrowExcerpt(entry, offsets) {
     const modal = new Modal(this.ui.plugin.app);
     modal.modalEl.addClass('pfr-research-modal', 'pfr-narrow-modal');
     iconLabel(modal.titleEl, 'scissors', '再摘一段');
@@ -657,7 +718,7 @@ class PoolPane {
       save.disabled = true;
       state.textContent = '';
       try {
-        const id = await this.ui.engine.narrowClipboardExcerpt(entry.id, entry.text, quote.selectionStart, quote.selectionEnd);
+        const id = await this.ui.engine.narrowClipboardExcerpt(entry.id, entry.text, ...selection());
         modal.close();
         this.refresh(id);
         new Notice('已存为一条独立摘录。');
@@ -666,13 +727,15 @@ class PoolPane {
         update();
       }
     }, true, 'tray');
+    const selection = selectionAtPress(save, () => [quote.selectionStart, quote.selectionEnd]);
     const update = () => {
-      const selected = quote.value.slice(quote.selectionStart, quote.selectionEnd).trim();
+      const selected = quote.value.slice(...selection()).trim();
       save.disabled = !selected || selected === quote.value.trim();
     };
-    for (const event of ['select', 'keyup', 'pointerup']) quote.addEventListener(event, update);
+    const stop = watchSelection(quote, update);
+    if (stop) modal.onClose = stop;
     modal.open();
-    quote.focus();
+    if (!isMobile) quote.focus();
     if (offsets) {
       const offset = n => entry.text.slice(0, n).replace(/\r\n?/g, '\n').length;
       quote.setSelectionRange(...offsets.map(offset));
@@ -720,6 +783,7 @@ class PoolPane {
     this.updateBatchControls();
     this.layout.dataset.hasEntry = String(Boolean(selected));
     if (requested) this.narrowList = false;
+    else if (isMobile && resetScroll) this.narrowList = true;
     this.showList(this.narrowList);
     this.show(selected, { total: active.length, trashTotal: deleted.length, inStage: inStage.length,
       fromSource: fromSource.filter(row => matchesStage(this.stage, row)).length });
@@ -750,7 +814,9 @@ class PoolPane {
       const members = doc.createEl('ul', { cls: 'pfr-pool-entries' });
       for (const row of excerpts) {
         const { entry } = row;
-        const item = members.createEl('li');
+        const line = members.createEl('li');
+        const touchSelect = isMobile && this.selecting;
+        const item = touchSelect ? line.createEl('label') : line;
         if (this.selecting) {
           item.addClass('pfr-pool-check-row');
           const check = item.createEl('input', { cls: 'pfr-pool-check', attr: {
@@ -765,7 +831,7 @@ class PoolPane {
           this.checkboxes.set(entry.id, check);
           if (entry.id === previous?.poolCheck) focus = check;
         }
-        const control = button(item, '', () => {
+        const control = touchSelect ? item.createSpan() : button(item, '', () => {
           this.selected = entry.id;
           for (const node of this.list.querySelectorAll('button')) node.setAttribute('aria-pressed', String(node === control));
           this.show(row);
@@ -773,7 +839,7 @@ class PoolPane {
         });
         control.addClass('pfr-pool-row');
         control.setAttribute('data-pool-id', entry.id);
-        control.setAttribute('aria-pressed', String(entry.id === this.selected));
+        if (!touchSelect) control.setAttribute('aria-pressed', String(entry.id === this.selected));
         const meta = [entry.locator, this.stage === 'all' ? stages[stageOf(row)] : ''].filter(Boolean).join(' · ');
         if (meta) control.createEl('small', { text: meta });
         control.createSpan({ text: entry.text.replace(/\s+/g, ' ').slice(0, 140) || '图摘' });
@@ -791,14 +857,15 @@ class PoolPane {
     let action;
     if (this.query) {
       iconLabel(title, 'search', '没有匹配的摘录');
-      action = ['清除搜索', () => { this.query = this.search.value = ''; this.refresh(null, true); this.search.focus(); }];
+      action = ['清除搜索', () => { this.query = this.search.value = ''; this.refresh(null, true); if (!isMobile) this.search.focus(); }];
     } else if (this.stage === 'trash' && !trashTotal) {
       iconLabel(title, 'trash-2', '废纸篓是空的');
       action = ['回待处理', () => { this.stage = 'waiting'; this.refresh(null, true); }];
     } else if (this.stage !== 'trash' && !total) {
       iconLabel(title, 'inbox', '加工池还是空的');
       if (trashTotal) action = ['查看废纸篓', () => { this.stage = 'trash'; this.refresh(null, true); }];
-      else panel.createEl('p', { text: '在漫读点亮「送研习」，或在研贴开启「复制时送研习」，摘录就会出现在这里。' });
+      else panel.createEl('p', { text: isMobile ? '在笔记编辑模式中选中文字，从命令面板运行「摘录到加工池」。'
+        : '可从漫读或研贴送入摘录，也可在笔记中选中文字，右键「摘录到加工池」。' });
     } else if (this.source !== 'all' && (inStage || !fromSource)) {
       iconLabel(title, 'inbox', '当前没有' + sources[this.source] + '摘录');
       action = ['查看全部来源', () => { this.source = 'all'; this.refresh(null, true); }];
@@ -834,7 +901,7 @@ class PoolPane {
     if (entry.parentId) meta.createSpan({ cls: 'pfr-narrow-tag', text: '二次摘录' });
     if (entry.locationUnverified) meta.createSpan({ text: '出处待核' });
     if (entry.trashedAt) meta.createSpan({ text: '废纸篓' });
-    if (!entry.trashedAt && process.platform === 'darwin' &&
+    if (!entry.trashedAt && isMacDesktop &&
         (entry.kind === 'wanderread' || clipboardSource(poolSource(entry)) || entry.pdfPath)) {
       this.originalButton = button(meta, entry.pdfPath ? '打开原 PDF' : '核对出处',
         () => entry.pdfPath && !entry.clipboardApp ? openOriginal(entry) : this.inspect(entry),
@@ -860,24 +927,24 @@ class PoolPane {
     if (entry.text) {
       footer.createEl('h3', { text: '制作练习' });
       const actions = footer.createDiv({ cls: 'pfr-pool-actions', attr: { role: 'group', 'aria-label': '制作练习' } });
-      const cloze = button(actions, '挖空卡', () => this.openCloze(), false, 'scissors');
+      const cloze = button(actions, '挖空卡', () => this.openCloze(selected()), false, 'scissors');
+      const selected = selectionAtPress(cloze, () => this.quoteSelection());
       cloze.setAttribute('title', markShortcut);
-      cloze.setAttribute('aria-keyshortcuts', mac ? 'Meta+Shift+K' : 'Control+Shift+K');
-      cloze.addEventListener('mousedown', event => event.preventDefault());
+      cloze.setAttribute('aria-keyshortcuts', commandKey ? 'Meta+Shift+K' : 'Control+Shift+K');
       button(actions, '短问答', () => new ShortAnswerAuthor(this.ui, entry).open(), false, 'message-circle');
       button(actions, '科研判断', () => this.ui.authorPool(entry), false, 'file-pen-line');
     }
     const links = footer.createDiv({ cls: 'pfr-pool-links' });
     if (entry.kind !== 'mobile') {
-      const note = button(links, '打开关联笔记', async () => {
+      const note = button(links, entry.note ? '打开原笔记' : '打开关联笔记', async () => {
         note.disabled = true;
         try { await this.ui.openArchivedSource(entry); }
         finally { note.disabled = false; }
       }, false, 'file-text');
     }
     if (entry.kind === 'pfr' && entry.text?.trim().length > 1) {
-      const narrow = button(links, '再摘一段…', () => this.narrowExcerpt(entry), false, 'scissors');
-      narrow.addEventListener('mousedown', event => event.preventDefault());
+      const narrow = button(links, '再摘一段…', () => this.narrowExcerpt(entry, selected()), false, 'scissors');
+      const selected = selectionAtPress(narrow, () => this.quoteSelection());
     }
     const parent = this.ui.engine.data.pool?.[entry.parentId];
     if (parent && parent.kind === entry.kind && parent.item === entry.item && !parent.trashedAt && !parent.discarded)

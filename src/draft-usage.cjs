@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 const { Notice, TFile } = require('obsidian');
-const { createHash, randomUUID } = require('crypto');
-const { mkdir, realpath, rename, unlink, writeFile } = require('fs/promises');
-const { homedir } = require('os');
-const { dirname, join } = require('path');
+const { isMacDesktop, isMobile, sha256, randomUUID } = require('./runtime.cjs');
 const { draftUsages } = require('./draft-evidence.cjs');
 const { clipboardFingerprint } = require('./review-pool.cjs');
 const { uuid } = require('./research-record.cjs');
@@ -28,7 +25,7 @@ class DraftUsageIndex {
     const { plugin, vault } = this;
     plugin.registerObsidianProtocolHandler('pfr-draft-use', params => this.open(params).catch(error => new Notice(error.message)));
     const { workspace } = plugin.app;
-    if (process.platform !== 'darwin' || !vault.on || !vault.adapter.getBasePath || !workspace.onLayoutReady) return;
+    if (!isMacDesktop || !vault.on || !vault.adapter.getBasePath || !workspace.onLayoutReady) return;
     for (const event of ['create', 'modify']) plugin.registerEvent(vault.on(event, file => this.queue(file)));
     plugin.registerEvent(vault.on('rename', file => this.queue(file)));
     plugin.registerEvent(vault.on('delete', file => {
@@ -62,8 +59,9 @@ class DraftUsageIndex {
   }
 
   async readBatch(files, fresh = false) {
-    for (let start = 0; start < files.length && !this.closed; start += 16) {
-      await Promise.allSettled(files.slice(start, start + 16).map(file => this.readCurrent(file, fresh)));
+    const batch = isMobile ? 3 : 16;
+    for (let start = 0; start < files.length && !this.closed; start += batch) {
+      await Promise.allSettled(files.slice(start, start + batch).map(file => this.readCurrent(file, fresh)));
     }
   }
 
@@ -98,7 +96,7 @@ class DraftUsageIndex {
   }
 
   publish() {
-    if (!this.ready || this.closed || !this.vault.adapter.getBasePath) return;
+    if (!isMacDesktop || !this.ready || this.closed || !this.vault.adapter.getBasePath) return;
     this.write = (this.write ?? Promise.resolve()).then(async () => {
       if (this.closed) return;
       const records = [], pfrUses = [];
@@ -119,8 +117,11 @@ class DraftUsageIndex {
       pfrUses.sort((a, b) => a.path.localeCompare(b.path));
       const body = JSON.stringify({ version: 1, uses: records, pfrUses });
       if (body === this.published) return;
+      const { mkdir, realpath, rename, unlink, writeFile } = require('fs/promises');
+      const { homedir } = require('os');
+      const { dirname, join } = require('path');
       const vault = await realpath(this.vault.adapter.getBasePath());
-      const key = createHash('sha256').update(vault).digest('hex');
+      const key = sha256(vault);
       const destination = join(homedir(), 'Library/Caches/local.wanderread.mac/draft-usages', key + '.json');
       await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
       const stage = destination + '.' + randomUUID() + '.tmp';
@@ -170,14 +171,14 @@ class DraftUsageIndex {
     await workspace.revealLeaf(leaf);
     if (leaf.view?.file !== file || !leaf.view.editor || leaf.view.getMode?.() === 'preview')
       await leaf.openFile(file, { active: true, state: { mode: 'source' } });
-    workspace.setActiveLeaf(leaf, { focus: true });
+    workspace.setActiveLeaf(leaf, { focus: !isMobile });
     const editor = leaf.view?.editor;
     const use = editor && this.matching(draftUsages(editor.getValue()), target);
     if (!use) throw Error('稿件已打开，引文的位置刚有变动。');
     const from = editor.offsetToPos(use.start), to = editor.offsetToPos(use.end);
     editor.setSelection(from, to);
     editor.scrollIntoView({ from, to }, true);
-    editor.focus();
+    if (!isMobile) editor.focus();
   }
 }
 

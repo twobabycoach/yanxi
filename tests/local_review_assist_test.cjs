@@ -91,5 +91,18 @@ async function rejects(work, match, name) { await assert.rejects(work, match, na
     /合适的线索/, 'short cues may not repeat the answer');
   await rejects(() => client.suggestHint({}, { kind: 'short-qa', question: '少了什么？' }), /先写好/,
     'incomplete questions are handled before opening a connection');
+  const cloze = { kind: 'cloze', question: '公地管理有时倚靠〔…〕。', answer: '社区规则', blankId: 'internal-only' };
+  next = { message: { content: '{"hint":"想想公用空间里谁来约定用法。"}' } };
+  check((await client.suggestHint({}, cloze)).hint.includes('公用空间'), 'a masked passage can request a blank-specific cue');
+  const blankPayload = JSON.parse(requests.findLast(entry => entry.route === '/api/chat').options.body.messages[1].content);
+  check(blankPayload.题型 === '挖空' && blankPayload.题干.includes('〔…〕') && !JSON.stringify(blankPayload).includes(cloze.blankId),
+    'the model sees the selected blank and its context without receiving the internal ID');
+  next = { message: { content: '{"hint":"这些约定就是社区规则。"}' } };
+  await rejects(() => client.suggestHint({}, cloze), /合适的线索/, 'cloze assistance rejects a cue that repeats the blank verbatim');
+  const attempt = { question: '这一结论适用于哪里？', reference: '样本全来自历史学。', answer: '只观察了研究历史的人。' };
+  next = { message: { content: '{"status":"aligned","note":"适用对象的意思一致。"}' } };
+  check((await client.assessAnswer({}, attempt)).status === 'aligned', 'an equivalent paraphrase gets comparison feedback');
+  next = { message: { content: '{"status":"partial","note":"少了条件。","rating":3}' } };
+  await rejects(() => client.assessAnswer({}, attempt), /可用的对照/, 'invalid feedback carrying a scheduling grade is discarded');
   console.log(`Local review model: ${checks} checks passed.`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 const { Modal, setIcon } = require('obsidian');
-const { randomUUID } = require('crypto');
+const { isMobile, randomUUID } = require('./runtime.cjs');
 const { button, iconLabel } = require('./review-view.cjs');
 const { studyRows, dueTime, reviewTopics } = require('./review-round.cjs');
 const { sourceLabels, researchOptions, reviewLengths } = require('./research-record.cjs');
@@ -28,9 +28,16 @@ class ReviewScopePicker extends Modal {
     const plan = reviewLengths[researchOptions(this.ui.plugin.settings.research).length];
     this.length.createEl('option', { text: plan.label, attr: { value: 'default' } });
     this.length.createEl('option', { text: '练完整个范围', attr: { value: 'whole' } });
-    this.search.addEventListener('input', () => {
-      this.query = this.search.value.trim().toLocaleLowerCase();
+    const search = () => {
+      const query = this.search.value.trim().toLocaleLowerCase();
+      if (query === this.query) return;
+      this.query = query;
       this.paintResults();
+    };
+    this.search.addEventListener('input', event => { if (!event.isComposing) search(); });
+    this.search.addEventListener('compositionend', search);
+    if (isMobile) this.search.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && !event.isComposing) this.search.blur();
     });
     this.results = body.createDiv({ cls: 'pfr-scope-results' });
     this.footer = body.createDiv({ cls: 'pfr-scope-footer' });
@@ -43,7 +50,7 @@ class ReviewScopePicker extends Modal {
       this.unread = bank.unread;
       this.search.disabled = false;
       this.choose('source');
-      this.search.focus();
+      if (!isMobile) this.search.focus();
     } catch (error) { this.results.textContent = error.message; }
   }
   onClose() {
@@ -68,6 +75,7 @@ class ReviewScopePicker extends Modal {
   matches(...texts) { return !this.query || texts.some(text => text.toLocaleLowerCase().includes(this.query)); }
   paintResults() {
     this.results.empty();
+    this.results.scrollTop = 0;
     if (!this.rows) return;
     if (this.mode === 'source') this.showSources();
     else if (this.mode === 'topics') this.showTopics();

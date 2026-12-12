@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-const { randomUUID } = require('crypto');
+const { randomUUID } = require('./runtime.cjs');
 const { assistRoute, sameAssistRoute } = require('./cloud-review-assist.cjs');
+const { answerAssessments } = require('./local-review-assist.cjs');
 const { button, iconLabel } = require('./review-view.cjs');
 const { studyHint, hintLimit, recallFrames, recallFrame } = require('./research-record.cjs');
 
@@ -86,6 +87,7 @@ function assistance(ui, group, operation, localLabel, cloudLabel, dataLabel) {
     request: async (context, signal) => {
       if (!sameAssistRoute(route, assistRoute(ui))) throw Error('AI 配置已更新，请重新打开当前编辑。');
       const result = await route.client[operation](route.options, context, signal);
+      if (operation === 'assessAnswer') return result;
       return operation === 'suggestHint' ? result.hint : result.question;
     }
   };
@@ -112,27 +114,27 @@ function questionField(parent, ui, { label, rows, placeholder, value = '', limit
   return { input, cancel };
 }
 
-function hintField(parent, ui, { value = '', readContext, onApply } = {}) {
+function hintField(parent, ui, { value = '', label = '复习提示', limit = hintLimit, watch = parent,
+  dataLabel = '你写的题答和相关材料', readContext, onApply } = {}) {
   const drawer = parent.createEl('details', { cls: 'pfr-author-hint' });
-  const summary = drawer.createEl('summary', { text: '复习提示' });
+  const summary = drawer.createEl('summary');
   const group = drawer.createDiv({ cls: 'pfr-question-editor' });
   const heading = group.createDiv({ cls: 'pfr-question-heading' });
   const id = 'pfr-hint-' + randomUUID();
   heading.createEl('label', { text: '卡住时给一条线索', attr: { for: id } });
   const input = group.createEl('input', { attr: {
-    id, type: 'text', maxlength: String(hintLimit), placeholder: '一个联想、类比或小情境，留一点给自己想'
+    id, type: 'text', maxlength: String(limit), placeholder: '一个联想、类比或小情境，留一点给自己想'
   } });
   input.value = studyHint(value);
-  const update = () => summary.setText(input.value.trim() ? '复习提示 · 已填写' : '复习提示');
+  const update = () => summary.setText(input.value.trim() ? label + ' · 已填写' : label);
   input.addEventListener('input', update);
   update();
-  const assist = assistance(ui, group, 'suggestHint', '本地拟提示', '云端拟提示', '你写的题答和相关材料');
-  if (!assist) return { input };
-  const cancel = modelSuggestion(group, heading, input, {
-    ...assist, waiting: '正在拟一条线索，你可以继续写。', watch: parent, readContext,
+  const assist = assistance(ui, group, 'suggestHint', '本地拟提示', '云端拟提示', dataLabel);
+  const cancel = assist && modelSuggestion(group, heading, input, {
+    ...assist, waiting: '正在拟一条线索，你可以继续写。', watch, readContext,
     onApply: () => { update(); onApply?.(); }
   });
-  return { input, cancel };
+  return { drawer, input, cancel, setValue: next => { input.value = next; update(); } };
 }
 
 function recallAuthorFields(parent, ui, { text, comment, onChange }) {
@@ -170,12 +172,64 @@ function recallAuthorFields(parent, ui, { text, comment, onChange }) {
   return { question: question.input, answer, hint: hint.input, frame: () => frame, cancel };
 }
 
-function showStudyHint(parent, card) {
-  const hint = studyHint(card.hint);
-  if (!hint) return;
+function showStudyHint(parent, values, onUse) {
+  const hints = values.map(studyHint).filter(Boolean);
+  if (!hints.length) return;
   const drawer = parent.createEl('details', { cls: 'pfr-study-hint' });
   iconLabel(drawer.createEl('summary'), 'lightbulb', '看提示');
-  drawer.createEl('p', { text: hint });
+  for (const hint of hints) drawer.createEl('p', { text: hint });
+  if (onUse) drawer.addEventListener('toggle', () => { if (drawer.open) onUse(); });
+  return drawer;
 }
 
-module.exports = { questionField, hintField, showStudyHint, recallAuthorFields };
+function reviewAnswerField(parent, placeholder) {
+  const label = parent.createEl('label', { cls: 'pfr-field pfr-review-answer-field' });
+  label.createSpan({ text: '这次怎么答' });
+  return label.createEl('textarea', { attr: { rows: '2', maxlength: '1600', placeholder } });
+}
+
+function answerComparison(parent, ui, { question, reference, answer }) {
+  if (!answer.trim()) return;
+  const group = parent.createDiv({ cls: 'pfr-answer-comparison' });
+  const header = group.createDiv({ cls: 'pfr-question-heading' });
+  const assist = assistance(ui, group, 'assessAnswer', '本地对照', '云端对照', '问题、你的参考答案和本次作答');
+  if (!assist) return;
+  const feedback = group.createDiv({ cls: 'pfr-answer-feedback', attr: { role: 'status' } });
+  feedback.hidden = true;
+  let pending, finished = false;
+  const cancel = () => {
+    if (!pending) return;
+    pending.abort();
+    pending = null;
+    feedback.hidden = true;
+    caption.setText(assist.label);
+  };
+  const control = button(header, '', async () => {
+    if (finished) return;
+    if (pending) { cancel(); return; }
+    const job = pending = new AbortController();
+    caption.setText('停止对照');
+    feedback.hidden = false;
+    feedback.setText('正在比对回答中的意思和要点…');
+    try {
+      const comparison = await assist.request({ question, reference, answer }, job.signal);
+      if (job !== pending) return;
+      finished = true;
+      feedback.empty();
+      feedback.createEl('strong', { text: answerAssessments[comparison.status] });
+      feedback.createEl('p', { text: comparison.note });
+      control.disabled = true;
+    } catch (error) {
+      if (job === pending) feedback.setText(error.message);
+    } finally {
+      if (job === pending) {
+        pending = null;
+        caption.setText(finished ? assist.source : assist.label);
+      }
+    }
+  });
+  const caption = iconLabel(control, 'sparkles', assist.label);
+  return cancel;
+}
+
+module.exports = { questionField, hintField, showStudyHint, recallAuthorFields, reviewAnswerField, answerComparison };

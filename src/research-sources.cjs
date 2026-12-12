@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 const { TFile } = require('obsidian');
+const { isMacDesktop, isMobile } = require('./runtime.cjs');
 const { sourcesInNote, uuid } = require('./research-record.cjs');
 const { poolSource, webOrigin } = require('./review-pool.cjs');
 
@@ -30,9 +31,11 @@ class SourceCatalog {
     const entries = includePool ? this.pool().filter(row => row.text).map(poolSource) : [];
     const directKeys = new Set(entries.map(sourceKey));
     let unread = 0;
-    for (let start = 0; start < files.length; start += 12) {
-      signal?.throwIfAborted();
-      const group = await Promise.allSettled(files.slice(start, start + 12).map(file => this.fromFile(file)));
+    // Bound concurrent reads on mobile, especially for files awaiting download.
+    const batchSize = isMobile ? 3 : 12;
+    for (let start = 0; start < files.length; start += batchSize) {
+      if (signal?.aborted) throw signal.reason || Error('查找已取消。');
+      const group = await Promise.allSettled(files.slice(start, start + batchSize).map(file => this.fromFile(file)));
       for (const result of group) {
         if (result.status === 'fulfilled') {
           for (const entry of result.value) if (!directKeys.has(sourceKey(entry))) entries.push(entry);
@@ -89,7 +92,7 @@ function wanderURL(source, draft, { revisit = false, origin } = {}) {
 }
 
 async function vaultTarget(vault) {
-  if (process.platform === 'darwin' && typeof vault.adapter.getBasePath === 'function') {
+  if (isMacDesktop && typeof vault.adapter.getBasePath === 'function') {
     try {
       const { readFile, realpath } = require('fs/promises');
       const { homedir } = require('os');
@@ -105,7 +108,7 @@ async function vaultTarget(vault) {
 
 function openWander(source, draft, options) {
   const url = wanderURL(source, draft, options);
-  if (!url || process.platform !== 'darwin') throw Error('可从这条 Obsidian 摘录查看出处。');
+  if (!url || !isMacDesktop) throw Error('可从这条 Obsidian 摘录查看出处。');
   const { execFile } = require('child_process');
   return new Promise((resolve, reject) => {
     execFile('/usr/bin/open', ['-b', 'local.wanderread.mac', url], { timeout: 8000 }, error => {
@@ -126,7 +129,7 @@ function clipboardURL(source, vault) {
 }
 
 async function openClipboardExcerpt(id, vault) {
-  if (!uuid.test(id) || process.platform !== 'darwin') throw Error('暂时打不开研贴。');
+  if (!uuid.test(id) || !isMacDesktop) throw Error('暂时打不开研贴。');
   const target = await vaultTarget(vault);
   const url = 'pfr://excerpt?note=' + id + '&vault=' + encodeURIComponent(target);
   const { execFile } = require('child_process');
@@ -137,7 +140,7 @@ async function openClipboardExcerpt(id, vault) {
 }
 
 async function openClipboardEvidence(source, { id, evidence, vault, from }) {
-  if (!clipboardURL(source, vault) || !uuid.test(id) || !uuid.test(evidence) || process.platform !== 'darwin'
+  if (!clipboardURL(source, vault) || !uuid.test(id) || !uuid.test(evidence) || !isMacDesktop
     || from != null && !returnParameters({ id, vault, from }))
     throw Error('这条研贴摘录缺少可核对的出处。');
   const { mkdir, writeFile, unlink } = require('fs/promises');
