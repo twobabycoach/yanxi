@@ -390,4 +390,4 @@ class ReviewEngine {
     // Existing due dates are deliberately preserved; policy applies to future answers.
   }
 }
-module.exports = { ReviewEngine, parseCards, distinctCards, cardBlock, Rating, MODEL, hash, recallGrades };
+module.exports = { ReviewEngine, parseCards, distinctCards, cardBlock, Rating, MODEL, hash, recallGrades, validRecall };

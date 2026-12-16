@@ -24,6 +24,31 @@ Turn research notes into spaced reviews and trace evidence back to its sources. 
 
 换设备前请结束当前一轮，等记录同步完成后再开始下一轮，避免多台设备同时评分。移动端回到前台时会在没有未结束复习的情况下检查记录，也可运行「重新读取复习记录与手机收件」。发现作答历史分叉或文件不完整时会暂停更新。研习无法自动合并两份独立修改的进度。如果反复提示不一致，请先保留两端的记录和备份，核对同步版本后再继续。
 
+### 跨设备冲突恢复
+
+从同步目录分别复制各设备的 `review-state.json`，并找出分叉前各设备共有的一份快照。`review-state.json.bak` 和状态文件格式相同，若核实为共同快照也可使用。把副本放到同步目录之外，在研习源码目录运行以下命令。需要 Node.js 20 或更新版本。
+
+```sh
+node scripts/recover-reviews.cjs --base copies/before.json \
+  --device Mac copies/mac.json --device iPhone copies/iphone.json \
+  --device iPad copies/ipad.json
+```
+
+终端会显示 JSON 格式的冲突诊断和合并预览。核对后，可在同一条命令末尾加 `--out copies/yanxi-recovered.json` 生成一份独立恢复文件。该路径须是插件目录之外的新文件。同步与应用恢复文件需另行处理。
+
+如果有可靠的时钟校准记录，可加 `--offset-ms iPhone 90000`。此例表示 iPhone 的时钟快了 90 秒。偏差值等于设备记录时间减去实际时间，慢 90 秒填 `-90000`。时钟校正仅用于合并同一卡片上分叉的评分。当两次独立作答校正后的时间相差不超过两分钟时，默认要求人工核对。可用 `--clock-tolerance-ms` 调整容差。退出码 `0` 表示预览或导出完成，`2` 表示有阻断项，`1` 表示命令、读取或输出失败。
+
+快照缺少已有的卡片状态会阻止导出。要诊断未记入快照的 Markdown 卡片编辑或删除，请同时提供共同快照和每台设备各自对应的完整笔记副本。在以下参数中，各目录应覆盖同一笔记范围，内部路径相对于同一笔记库根目录。
+
+```sh
+--base-notes copies/before-notes --device-notes Mac copies/mac-notes \
+  --device-notes iPhone copies/iphone-notes --device-notes iPad copies/ipad-notes
+```
+
+脚本从这些目录只读扫描 Markdown，跳过隐藏条目和符号链接。扫描结果只保留卡片编号、内容校验值和笔记相对路径。报告里的 `noteChanges` 会列出增删、修改和移动。没有并发作答的笔记卡删除可通过诊断，随恢复文件保留原有排程记录。恢复文件沿用原有状态格式，包含加工池等已有数据。只提供状态快照时，未登记的 Markdown 改动需要另外核对原笔记。
+
+报告会列出各设备的快照校验值，以及受影响卡片的复习时间、到期时间和版本变化。同卡分叉重放会保留事件编号并重算排程。旧分叉快照应作为原始备份保存。若另行确认并采用恢复文件，后续比较应以恢复后的共同快照为起点。
+
 ## 可选联动
 
 在 macOS 上，漫读可把文献摘录送进加工池，[研贴](https://github.com/twobabycoach/paste-for-research)可把网页和聊天摘录送入加工池。配对和摘录队列保存在笔记库内。移动端可以查看同步过来的摘录、笔记和网页来源，调用漫读或研贴回到原文需要 Mac。
